@@ -856,3 +856,116 @@ def test_close_stops_the_subprocesses_of_an_external_interpreter_worker(tmp_path
         assert _survivors(pids) == []
     finally:
         _kill(pids)
+
+
+_HELPER_PROBE = """\
+import importlib.util
+import os
+import subprocess
+import sys
+import protocol_helper
+child = subprocess.run(
+    [sys.executable, "-c", "import importlib.util; print(importlib.util.find_spec('protocol_helper') is None)"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+print(protocol_helper.VALUE, "PHYSICALAI_ISOLATE_HELPERS" in os.environ, child.stdout.strip())
+"""
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_helpers_are_importable_by_the_entrypoint_only(tmp_path: Path, external: bool) -> None:
+    """Listed helper modules become importable without PYTHONPATH, and not in the worker's subprocesses."""
+    target = ExternalInterpreter(sys.executable) if external else _linked_prepared(tmp_path / "prepared")
+    helper = tmp_path / "plugin" / "protocol_helper.py"
+    helper.parent.mkdir()
+    helper.write_text("VALUE = 'helper'\n", encoding="utf-8")
+    (helper.parent / "other_module.py").write_text("", encoding="utf-8")
+    entrypoint = tmp_path / "worker.py"
+    entrypoint.write_text(_HELPER_PROBE, encoding="utf-8")
+
+    result = run(target, entrypoint, capture_output=True, helpers=(helper,))
+    session = start(target, entrypoint, stdout=subprocess.PIPE, helpers=(str(helper),))
+    stdout, _ = session.communicate(timeout=10)
+
+    assert result.stdout == b"helper False True\n"
+    assert stdout == result.stdout
+
+
+def test_helpers_cannot_be_added_through_the_host_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    helpers = tmp_path / "helpers"
+    helpers.mkdir()
+    (helpers / "protocol_helper.py").write_text("", encoding="utf-8")
+    entrypoint = tmp_path / "worker.py"
+    entrypoint.write_text(
+        "import importlib.util\nprint(importlib.util.find_spec('protocol_helper') is None)\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("PHYSICALAI_ISOLATE_HELPERS", str(helpers))
+
+    for target in (_linked_prepared(tmp_path / "prepared"), ExternalInterpreter(sys.executable)):
+        assert run(target, entrypoint, capture_output=True).stdout == b"True\n"
+
+
+def test_helpers_win_over_installed_packages_and_come_from_resources(tmp_path: Path) -> None:
+    archive = tmp_path / "resources.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("plugin/pytest.py", "VALUE = 'helper'\n")
+    entrypoint = tmp_path / "worker.py"
+    entrypoint.write_text("import pytest\nprint(pytest.VALUE)\n", encoding="utf-8")
+
+    result = run(
+        ExternalInterpreter(sys.executable),
+        entrypoint,
+        capture_output=True,
+        helpers=(zipfile.Path(archive, "plugin/pytest.py"),),
+    )
+
+    assert result.stdout == b"helper\n"
+
+
+@pytest.mark.parametrize(
+    ("names", "error", "match"),
+    [
+        (("json.py",), ValueError, "standard library"),
+        (("helper.txt",), ValueError, "module file"),
+        (("not-a-name.py",), ValueError, "module file"),
+        (("helper.py", "helper.py"), ValueError, "listed twice"),
+        (("missing.py",), FileNotFoundError, "not found"),
+    ],
+)
+def test_start_rejects_invalid_helpers(
+    tmp_path: Path,
+    names: tuple[str, ...],
+    error: type[Exception],
+    match: str,
+) -> None:
+    entrypoint = tmp_path / "worker.py"
+    entrypoint.write_text("", encoding="utf-8")
+    helpers = []
+    for name in names:
+        helper = tmp_path / name
+        if name != "missing.py":
+            helper.write_text("", encoding="utf-8")
+        helpers.append(helper)
+
+    with pytest.raises(error, match=match):
+        start(ExternalInterpreter(sys.executable), entrypoint, helpers=helpers)
+    with pytest.raises(TypeError, match="sequence"):
+        start(ExternalInterpreter(sys.executable), entrypoint, helpers=str(tmp_path / "helper.py"))  # type: ignore[arg-type]
+
+
+def test_bare_external_interpreter_names_are_found_on_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "custom-python"
+    python.write_text("", encoding="utf-8")
+    python.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.chdir(tmp_path)
+
+    assert ExternalInterpreter("custom-python").python == python
+    assert ExternalInterpreter("missing-python").python == tmp_path / "missing-python"

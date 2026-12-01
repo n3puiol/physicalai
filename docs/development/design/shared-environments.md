@@ -159,6 +159,12 @@ session.close()                                              # stdin, then SIGTE
 
 One prepared environment may back several sessions over time. `run` waits for a finite job; `start` retains a process for repeated requests. The message protocol over a session's pipes belongs to the consumer (Engine, Runtime adapter), not to `physicalai.isolate`.
 
+A session may also receive **helper modules**: `start(prepared, INFER_WORKER, helpers=(PROTOCOL_MODULE,))` copies each listed single-file module into a private folder and puts it first on the entrypoint's `sys.path`. This lets a consumer ship its protocol code once, in the host package, instead of a copy inside every plugin's worker folder. It deliberately loosens the rule that a prepared environment imports only its own packages and the entrypoint's code, so it is bounded:
+
+- Only the listed `.py` files become importable, never their folders, so passing one module from inside a package does not expose the rest of that package. Unlike `PYTHONPATH`, nothing is inherited from the host environment: isolate strips `PHYSICALAI_ISOLATE_HELPERS` (the variable naming the folder) from the caller's environment, and the bootstrap removes it before running the entrypoint, so processes the entrypoint starts do not see the helpers.
+- Helpers go before site-packages, so a helper wins over an installed distribution with the same name (the host's protocol version is the one that runs); names of standard-library modules are rejected.
+- Helpers are trusted like the entrypoint: they come from the calling package, never from a model package or a peer. Helper code must run on every Python the consumer's environments use (for example, Python 3.10 for some upstream projects), with only the standard library and packages those environments are known to provide.
+
 **Do not** put the worker script on the Environment declaration. Plugins already use different entrypoints on the same environment (train vs export vs infer). Those paths live next to the engine or adapter and are passed at launch.
 
 `ExternalInterpreter(python)` stands in for a prepared environment in `run` and `start` when the caller manages the interpreter, such as a user's own virtual environment chosen with Studio's `--interpreter`. The session behaves the same (bootstrap, process group, lifeline, `close()`), but isolate passes the environment through unchanged, including `PYTHONPATH`, so the child imports whatever that interpreter can.
