@@ -13,6 +13,7 @@ import stat
 import subprocess  # noqa: S404  # nosec B404  # ruff: ignore[noqa-comments] - uv uses fixed argv with shell disabled.
 import sys
 import tempfile
+import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -33,6 +34,9 @@ else:
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
+
+    # nosemgrep: python.lang.compatibility.python37.python37-compatibility-importlib2 - Runtime requires Python 3.11+.
+    from importlib.resources.abc import Traversable
     from typing import Any
 
 _MARKER = ".physicalai-isolate.json"
@@ -130,7 +134,8 @@ class UvProvider:
     Attributes:
         cache_dir: Optional directory storing prepared environments. Defaults to
             ``PHYSICALAI_ISOLATE_CACHE`` or ``$XDG_CACHE_HOME/physicalai/isolate``.
-        uv: Optional explicit path or command name for the ``uv`` executable.
+        uv: Optional explicit path or command name for the ``uv`` executable. Defaults to the
+            executable of the ``uv`` Python package when it is installed, then ``uv`` on ``PATH``.
     """
 
     cache_dir: Path | None = None
@@ -193,11 +198,76 @@ class UvProvider:
             )
 
     def _uv_executable(self) -> str:
-        executable = shutil.which(os.fspath(self.uv) if self.uv is not None else "uv")
+        executable = shutil.which(os.fspath(self.uv) if self.uv is not None else _packaged_uv() or "uv")
         if executable is None:
             msg = "Preparing isolated environments requires the 'uv' executable on PATH."
             raise RuntimeError(msg)
         return executable
+
+
+def _packaged_uv() -> str | None:
+    """Return the executable of the ``uv`` Python package, which works without an activated venv.
+
+    Returns:
+        The executable path, or ``None`` when the package is not installed.
+    """
+    try:
+        from uv import find_uv_bin  # noqa: PLC0415  # ruff: ignore[noqa-comments] - optional package.
+    except ImportError:
+        return None
+    try:
+        return find_uv_bin()
+    except FileNotFoundError:
+        return None
+
+
+def locked_version(project: Path | Traversable, package: str) -> str:
+    """Return the version of *package* pinned in a uv project's ``uv.lock``.
+
+    Use it to check what a worker reports against what its environment was built from.
+
+    Args:
+        project: Project folder holding ``uv.lock``: a prepared environment's
+            :attr:`~PreparedEnvironment.project`, or a bundled project before preparation.
+        package: Distribution name; ``-``, ``_`` and ``.`` and case are not significant.
+
+    Returns:
+        The exact locked version.
+
+    Raises:
+        FileNotFoundError: If the project has no ``uv.lock``.
+        ValueError: If the lock is a symbolic link or invalid TOML, or does not pin exactly one
+            version of *package*.
+    """
+    lock = project / "uv.lock"
+    if isinstance(lock, Path) and lock.is_symlink():
+        msg = f"Project lock cannot be a symbolic link: {lock}."
+        raise ValueError(msg)
+    if not lock.is_file():
+        msg = f"Project has no uv.lock: {project}."
+        raise FileNotFoundError(msg)
+    try:
+        data = tomllib.loads(lock.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        msg = f"Project lock is not valid TOML: {lock}."
+        raise ValueError(msg) from exc
+    wanted = _distribution_name(package)
+    versions = {
+        entry["version"]
+        for entry in data.get("package", [])
+        if isinstance(entry, dict)
+        and isinstance(entry.get("name"), str)
+        and _distribution_name(entry["name"]) == wanted
+        and isinstance(entry.get("version"), str)
+    }
+    if len(versions) != 1:
+        msg = f"Expected one locked version of {package!r} in {lock}, found {sorted(versions)}."
+        raise ValueError(msg)
+    return versions.pop()
+
+
+def _distribution_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def prepare(

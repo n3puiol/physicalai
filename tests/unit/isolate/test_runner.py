@@ -856,3 +856,180 @@ def test_close_stops_the_subprocesses_of_an_external_interpreter_worker(tmp_path
         assert _survivors(pids) == []
     finally:
         _kill(pids)
+
+
+_HELPER_PROBE = """\
+import importlib.util
+import os
+import subprocess
+import sys
+import protocol_helper
+import pytest
+child = subprocess.run(
+    [sys.executable, "-c", "import importlib.util; print(importlib.util.find_spec('protocol_helper') is None)"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+injected = importlib.util.find_spec("injected_helper") is None
+print(protocol_helper.VALUE, pytest.VALUE, "PHYSICALAI_ISOLATE_HELPERS" in os.environ, child.stdout.strip(), injected)
+"""
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_helper_modules_are_importable_by_the_worker_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    external: bool,
+) -> None:
+    """Helpers load from files or package resources and win over installed packages.
+
+    Processes the worker starts with a fresh interpreter do not see them, and the host environment cannot add any.
+    """
+    target = ExternalInterpreter(sys.executable) if external else _linked_prepared(tmp_path / "prepared")
+    helper = tmp_path / "plugin" / "protocol_helper.py"
+    helper.parent.mkdir()
+    helper.write_text("VALUE = 'helper'\n", encoding="utf-8")
+    (helper.parent / "other_module.py").write_text("", encoding="utf-8")
+    archive = tmp_path / "resources.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("plugin/pytest.py", "VALUE = 'resource'\n")
+    injected = tmp_path / "injected"
+    injected.mkdir()
+    (injected / "injected_helper.py").write_text("", encoding="utf-8")
+    monkeypatch.setenv("PHYSICALAI_ISOLATE_HELPERS", str(injected))
+    entrypoint = tmp_path / "worker.py"
+    entrypoint.write_text(_HELPER_PROBE, encoding="utf-8")
+    helpers = (helper, zipfile.Path(archive, "plugin/pytest.py"))
+
+    result = run(target, entrypoint, capture_output=True, helpers=helpers)
+    session = start(target, entrypoint, stdout=subprocess.PIPE, helpers=(str(helper), helpers[1]))
+    stdout, _ = session.communicate(timeout=10)
+
+    assert result.stdout == b"helper resource False True True\n"
+    assert stdout == result.stdout
+
+
+@pytest.mark.parametrize(
+    ("names", "error", "match"),
+    [
+        (("json.py",), ValueError, "standard library"),
+        (("helper.txt",), ValueError, "module file"),
+        (("not-a-name.py",), ValueError, "module file"),
+        (("helper.py", "helper.py"), ValueError, "listed twice"),
+        (("missing.py",), FileNotFoundError, "not found"),
+    ],
+)
+def test_start_rejects_invalid_helpers(
+    tmp_path: Path,
+    names: tuple[str, ...],
+    error: type[Exception],
+    match: str,
+) -> None:
+    entrypoint = tmp_path / "worker.py"
+    entrypoint.write_text("", encoding="utf-8")
+    helpers = []
+    for name in names:
+        helper = tmp_path / name
+        if name != "missing.py":
+            helper.write_text("", encoding="utf-8")
+        helpers.append(helper)
+
+    with pytest.raises(error, match=match):
+        start(ExternalInterpreter(sys.executable), entrypoint, helpers=helpers)
+    with pytest.raises(TypeError, match="sequence"):
+        start(ExternalInterpreter(sys.executable), entrypoint, helpers=str(tmp_path / "helper.py"))  # type: ignore[arg-type]
+
+
+def test_bare_external_interpreter_names_are_found_on_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "custom-python"
+    python.write_text("", encoding="utf-8")
+    python.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.chdir(tmp_path)
+
+    assert ExternalInterpreter("custom-python").python == python
+    assert ExternalInterpreter("missing-python").python == tmp_path / "missing-python"
+
+
+_TERMINAL_HOST = """\
+import fcntl
+import os
+import sys
+import termios
+from pathlib import Path
+from physicalai.isolate import ExternalInterpreter, run, start
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)  # The pseudo-terminal becomes this new session's terminal.
+worker = Path(sys.argv[2])
+if sys.argv[1] == "run":
+    result = run(ExternalInterpreter(sys.executable), worker, check=False)
+    print("host", result.returncode, os.tcgetpgrp(0) == os.getpgrp(), flush=True)
+else:
+    with start(ExternalInterpreter(sys.executable), worker) as session:
+        print("host read", input("Host prompt: "), flush=True)
+"""
+
+
+def _in_terminal(tmp_path: Path, mode: str, worker_source: str, replies: dict[bytes, bytes]) -> bytes:
+    """Run a host script with a pseudo-terminal as its controlling terminal; answer each prompt once."""
+    import pty
+    import select
+
+    worker = tmp_path / "worker.py"
+    worker.write_text(worker_source, encoding="utf-8")
+    controller, terminal = pty.openpty()
+    host = subprocess.Popen(
+        [sys.executable, "-c", _TERMINAL_HOST, mode, str(worker)],
+        stdin=terminal,
+        stdout=terminal,
+        stderr=terminal,
+        start_new_session=True,
+    )
+    os.close(terminal)
+    output = b""
+    pending = dict(replies)
+    try:
+        deadline = time.monotonic() + 20
+        while b"host " not in output and time.monotonic() < deadline:
+            for prompt in [prompt for prompt in pending if prompt in output]:
+                time.sleep(0.2)
+                os.write(controller, pending.pop(prompt))
+            with suppress(OSError):
+                if select.select([controller], [], [], 0.1)[0]:
+                    output += os.read(controller, 1024)
+        with suppress(subprocess.TimeoutExpired):
+            host.wait(timeout=10)
+    finally:
+        if host.poll() is None:
+            host.kill()
+            host.wait()
+        os.close(controller)
+    return output
+
+
+@posix_only
+def test_run_gives_the_terminal_to_a_worker_that_prompts(tmp_path: Path) -> None:
+    """The worker can read a prompt and ignores Ctrl+Z, and the host gets the terminal back.
+
+    A worker left in a background process group is stopped (SIGTTIN) as soon as it reads a prompt;
+    stopped by Ctrl+Z, it would keep the terminal while the host waits.
+    """
+    output = _in_terminal(
+        tmp_path,
+        "run",
+        "print('worker read', input('Enter your choice: '))\n",
+        {b"Enter your choice": b"\x1ayes\n"},  # Ctrl+Z, then the answer.
+    )
+
+    assert b"worker read yes" in output, output
+    assert b"host 0 True" in output, output
+
+
+@posix_only
+def test_start_leaves_the_terminal_with_the_host(tmp_path: Path) -> None:
+    """A long-lived session does not take the keyboard away from the host."""
+    output = _in_terminal(tmp_path, "start", "import time\ntime.sleep(30)\n", {b"Host prompt": b"key\n"})
+
+    assert b"host read key" in output, output

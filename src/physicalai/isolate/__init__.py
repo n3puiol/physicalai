@@ -4,10 +4,19 @@
 """Prepare locked Python environments and launch trusted process sessions.
 
 This package uses only the Python standard library and the ``uv``/``git``
-executables. It does not import other ``physicalai`` packages.
+executables (``uv`` from the ``uv`` Python package when it is installed). It
+does not import other ``physicalai`` packages.
 """
 
-from ._environment import PreparedEnvironment, Provider, UvProvider, list_prepared, prepare, remove_prepared
+from ._environment import (
+    PreparedEnvironment,
+    Provider,
+    UvProvider,
+    list_prepared,
+    locked_version,
+    prepare,
+    remove_prepared,
+)
 from ._runner import ExternalInterpreter, Session, run, start
 from ._sources import (
     BundledPatches,
@@ -36,6 +45,7 @@ __all__ = [
     "SyncProfile",
     "UvProvider",
     "list_prepared",
+    "locked_version",
     "prepare",
     "remove_prepared",
     "run",

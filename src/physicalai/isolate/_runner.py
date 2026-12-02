@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess  # noqa: S404  # nosec B404  # ruff: ignore[noqa-comments] - entrypoints use argv with shell disabled.
+import sys
 import tempfile
 import weakref
 from contextlib import ExitStack, contextmanager, suppress
@@ -40,8 +42,16 @@ _HOST_INTERPRETER_VARIABLES = frozenset({
     "VIRTUAL_ENV_PROMPT",
     "__PYVENV_LAUNCHER__",
 })
+# Names the session's helper-module folder; set only by start() and removed by the bootstrap.
+_HELPERS_VARIABLE = "PHYSICALAI_ISOLATE_HELPERS"
+# Set only by run() when the worker gets the terminal: the bootstrap then ignores Ctrl+Z (SIGTSTP),
+# and so do the worker's subprocesses, which inherit the ignored disposition.
+# shortcut: Ctrl+Z does nothing during a terminal run; add job control (wait with WUNTRACED, take the
+# terminal back, stop the host) if users need to suspend a run.
+_FOREGROUND_VARIABLE = "PHYSICALAI_ISOLATE_FOREGROUND"
 
-# Runs the entrypoint without putting its folder or the working directory on sys.path.
+# Runs the entrypoint without putting its folder or the working directory on sys.path; a session's
+# helper modules (start(helpers=...)) go first on sys.path, for the entrypoint process only.
 # argv[1] is a lifeline pipe fd (or "-"). A detached supervisor in the worker's process group
 # holds it and kills the group on EOF: when the host exits, or when the session releases it
 # after the worker exits. Double-forking keeps the supervisor out of the worker's children,
@@ -53,6 +63,11 @@ if sys.path[:1] == [""]:
 import os
 import runpy
 import signal
+helpers = os.environ.pop("PHYSICALAI_ISOLATE_HELPERS", None)
+if helpers:
+    sys.path.insert(0, helpers)
+if os.environ.pop("PHYSICALAI_ISOLATE_FOREGROUND", None):
+    signal.signal(signal.SIGTSTP, signal.SIG_IGN)
 lifeline = sys.argv[1]
 sys.argv = sys.argv[2:]
 def _supervise(fd):
@@ -130,15 +145,20 @@ class ExternalInterpreter:
 
         Args:
             python: Path to the Python executable, such as ``sys.executable`` or a command-line
-                value. ``~`` is expanded, and a relative path is made absolute against the current
+                value. ``~`` is expanded; a bare name such as ``python3`` is looked up on ``PATH``,
+                as a shell would; and a relative path is made absolute against the current
                 directory, so a session's ``cwd`` does not change it.
 
         Raises:
             ValueError: If the path is empty.
         """
-        if not os.fspath(python):
+        name = os.fspath(python)
+        if not name:
             msg = "External interpreter path cannot be empty."
             raise ValueError(msg)
+        if Path(name).name == name and name not in {".", "..", "~"}:
+            # A name not found on PATH stays relative and fails at launch, like a missing path.
+            python = shutil.which(name) or name
         # absolute(), not resolve(): following a venv's bin/python symlink would run the base
         # interpreter without the venv.
         object.__setattr__(self, "python", Path(python).expanduser().absolute())
@@ -346,11 +366,18 @@ def run(
     env: Mapping[str, str] | None = None,
     input_data: bytes | None = None,
     capture_output: bool = False,
+    helpers: Sequence[str | os.PathLike[str] | Traversable] = (),
 ) -> subprocess.CompletedProcess[bytes]:
     """Run a Python entrypoint to completion in a prepared environment or external interpreter.
 
     From a prepared environment, only the entrypoint's own code and the environment's packages
     are importable: a single script, or a folder with ``__main__.py`` whose modules sit inside it.
+
+    Without *input_data*, when the host's stdin is a terminal and the host is its foreground job,
+    the worker gets the terminal while it runs, as a shell job does: it can prompt, and it receives
+    Ctrl+C itself. The host gets the terminal back when the run ends. Ctrl+Z is ignored, because
+    stopping the worker alone would leave the host waiting with the terminal. :func:`start` never
+    hands over the terminal; the host keeps it while a session runs.
 
     Args:
         prepared: Environment returned by :func:`physicalai.isolate.prepare`, or an
@@ -366,6 +393,7 @@ def run(
             here, and the environment is activated; an external interpreter gets it unchanged.
         input_data: Bytes sent to the child's stdin.
         capture_output: Capture stdout and stderr in the completed-process result.
+        helpers: Host-supplied single-file modules the entrypoint can import; see :func:`start`.
 
     Returns:
         The standard-library completed-process result.
@@ -374,7 +402,8 @@ def run(
         subprocess.CalledProcessError: If *check* is set and the worker exits with a non-zero status.
         subprocess.TimeoutExpired: If the worker does not finish within *timeout*.
     """
-    session = start(
+    foreground = input_data is None and _owns_terminal()
+    session = _start(
         prepared,
         entrypoint,
         args,
@@ -383,14 +412,21 @@ def run(
         stdin=None if input_data is None else subprocess.PIPE,
         stdout=subprocess.PIPE if capture_output else None,
         stderr=subprocess.PIPE if capture_output else None,
+        helpers=helpers,
+        foreground=foreground,
     )
-    with session:
-        try:
-            stdout, stderr = session.communicate(input_data, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            session.kill()
-            raise
-        returncode = session.wait()
+    terminal = _take_terminal(session.pid) if foreground else None
+    try:
+        with session:
+            try:
+                stdout, stderr = session.communicate(input_data, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                session.kill()
+                raise
+            returncode = session.wait()
+    finally:
+        if terminal is not None:
+            _return_terminal(terminal, session.pid)
     command = list(session.args)
     if check and returncode:
         raise subprocess.CalledProcessError(returncode, command, stdout, stderr)
@@ -409,6 +445,7 @@ def start(
     stderr: int | IO[Any] | None = None,
     pass_fds: Sequence[int] = (),
     bufsize: int = -1,
+    helpers: Sequence[str | os.PathLike[str] | Traversable] = (),
 ) -> Session:
     """Start an entrypoint and return a controllable process session.
 
@@ -432,14 +469,56 @@ def start(
             :class:`ValueError` on Windows.
         bufsize: Stream buffer size passed to :class:`subprocess.Popen` (``-1`` uses the
             system default; ``0`` selects unbuffered binary streams).
+        helpers: Single-file Python modules (``name.py`` paths or importlib resources) that the
+            entrypoint can import by name, such as a consumer's message-protocol module. They are
+            copied into a private folder that goes first on the entrypoint's ``sys.path``, so a
+            helper wins over an installed package of the same name; names of standard-library
+            modules are rejected. Processes the entrypoint starts with a fresh interpreter do not see
+            them; ``multiprocessing`` children copy ``sys.path`` and do. Only the listed
+            files become importable, unlike ``PYTHONPATH``, which isolate removes; they run with
+            the same trust as the entrypoint.
 
     Returns:
         A session exposing process status, streams, and lifecycle methods.
     """
+    return _start(
+        prepared,
+        entrypoint,
+        args,
+        cwd=cwd,
+        env=env,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+        pass_fds=pass_fds,
+        bufsize=bufsize,
+        helpers=helpers,
+    )
+
+
+def _start(
+    prepared: PreparedEnvironment | ExternalInterpreter,
+    entrypoint: str | os.PathLike[str] | Traversable,
+    args: Sequence[str] = (),
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    stdin: int | IO[Any] | None = None,
+    stdout: int | IO[Any] | None = None,
+    stderr: int | IO[Any] | None = None,
+    pass_fds: Sequence[int] = (),
+    bufsize: int = -1,
+    helpers: Sequence[str | os.PathLike[str] | Traversable] = (),
+    foreground: bool = False,
+) -> Session:
     _check_launch(prepared, args, pass_fds)
     child_env = _child_environment(prepared, env)
+    if foreground:
+        child_env[_FOREGROUND_VARIABLE] = "1"
     resources_stack = ExitStack()
     try:
+        if helpers:
+            child_env[_HELPERS_VARIABLE] = str(resources_stack.enter_context(_helper_folder(helpers)))
         script = resources_stack.enter_context(_entrypoint_path(entrypoint))
         process, command = _launch(
             prepared,
@@ -458,6 +537,51 @@ def start(
         resources_stack.close()
         raise
     return Session(process, command, resources_stack.close)
+
+
+def _owns_terminal() -> bool:
+    """Return whether the host's stdin is a terminal whose foreground job is the host's process group."""
+    if not _POSIX:
+        return False
+    try:
+        return os.isatty(0) and os.tcgetpgrp(0) == os.getpgrp()
+    except OSError:
+        return False
+
+
+def _take_terminal(group: int) -> int | None:
+    """Make the worker's process group the terminal's foreground job, as a shell does.
+
+    The worker runs in its own process group, which the terminal treats as a background job:
+    reading the terminal would stop it with SIGTTIN, for example at a framework's prompt.
+
+    Returns:
+        The terminal descriptor handed to the worker, or ``None``.
+    """
+    if not _set_foreground(0, group):
+        return None
+    # The worker may have read the terminal before it got the foreground, and stopped.
+    with suppress(ProcessLookupError):
+        os.killpg(group, signal.SIGCONT)
+    return 0
+
+
+def _return_terminal(terminal: int, group: int) -> None:
+    with suppress(OSError):
+        if os.tcgetpgrp(terminal) == group:
+            _set_foreground(terminal, os.getpgrp())
+
+
+def _set_foreground(terminal: int, group: int) -> bool:
+    # A background caller gets SIGTTOU from tcsetpgrp() unless it blocks the signal, as shells do.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+    try:
+        os.tcsetpgrp(terminal, group)
+    except OSError:
+        return False
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    return True
 
 
 def _launch(
@@ -522,6 +646,31 @@ def _entrypoint_path(
         yield path
 
 
+@contextmanager
+def _helper_folder(
+    helpers: Sequence[str | os.PathLike[str] | Traversable],
+) -> Generator[Path, None, None]:
+    if isinstance(helpers, (str, os.PathLike)):
+        msg = "helpers must be a sequence of module files, not a single path."
+        raise TypeError(msg)
+    with tempfile.TemporaryDirectory(prefix="physicalai-isolate-helpers-") as temporary:
+        folder = Path(temporary).resolve()
+        for helper in helpers:
+            source = Path(helper).expanduser() if isinstance(helper, (str, os.PathLike)) else helper
+            module = source.name.removesuffix(".py")
+            if not source.name.endswith(".py") or not module.isidentifier() or module in sys.stdlib_module_names:
+                msg = f"Helper must be a .py module file that does not shadow the standard library: {source.name!r}."
+                raise ValueError(msg)
+            if (folder / source.name).exists():
+                msg = f"Helper module {module!r} is listed twice."
+                raise ValueError(msg)
+            if not source.is_file():
+                msg = f"Helper module not found: {source}."
+                raise FileNotFoundError(msg)
+            _copy_tree(source, folder / source.name, label="Helper module")
+        yield folder
+
+
 def _check_entrypoint(path: Path) -> None:
     if not (path.is_file() or (path / "__main__.py").is_file()):
         msg = f"Entrypoint must be a file or a folder containing __main__.py: {path}."
@@ -564,9 +713,15 @@ def _child_environment(
     env: Mapping[str, str] | None,
 ) -> dict[str, str]:
     base = os.environ if env is None else env
+    # Only isolate sets its bootstrap variables; inherited values must not reach the bootstrap.
+    base = {
+        key: value
+        for key, value in base.items()
+        if _variable_name(key) not in {_HELPERS_VARIABLE, _FOREGROUND_VARIABLE}
+    }
     if isinstance(prepared, ExternalInterpreter):
         # The caller manages this interpreter, so its environment is theirs to set.
-        return dict(base)
+        return base
     child = {key: value for key, value in base.items() if _variable_name(key) not in _HOST_INTERPRETER_VARIABLES}
     path_key = next((key for key in child if _variable_name(key) == "PATH"), "PATH")
     search_path = child.get(path_key, os.defpath)
