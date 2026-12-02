@@ -22,6 +22,14 @@
 
 * **mujoco:** `POST /studio/recording` (now `404`), the viewer's **Record in Studio** controls, the `start --studio-url` option and `MuJoCoRobot(studio_url=...)`: the simulation no longer connects to Studio, whose websocket session it used has not worked since Studio's runtime sessions changed. Studio records the autopilot from its recording page instead.
 
+## [0.6.2](https://github.com/n3puiol/physicalai/compare/physicalai-mujoco-plugin-v0.6.1...physicalai-mujoco-plugin-v0.6.2) (2026-12-02)
+
+
+### 🔧 Chores
+
+* **main:** release physicalai-mujoco-plugin 0.6.1 ([#491](https://github.com/n3puiol/physicalai/issues/491)) ([b100891](https://github.com/n3puiol/physicalai/commit/b10089112306bb5189247b30a5348517145923ba))
+* move robot plugins into `./plugins/robots` ([#484](https://github.com/n3puiol/physicalai/issues/484)) ([c2535de](https://github.com/n3puiol/physicalai/commit/c2535de38a38950f4ad0f4b73178ba53429efa16))
+
 ## [0.6.1](https://github.com/openvinotoolkit/physicalai/compare/physicalai-mujoco-plugin-v0.6.0...physicalai-mujoco-plugin-v0.6.1) (2026-12-01)
 
 
