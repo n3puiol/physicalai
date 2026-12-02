@@ -13,6 +13,7 @@ This section contains task-oriented guides for common runtime workflows.
 - [Load an exported policy](inference/load-exported-policy.md)
 - [Use a manifest](inference/use-manifest.md)
 - [Configure preprocessing and postprocessing](inference/configure-pre-post-processing.md)
+- [Run a policy in an isolated worker](inference/run-a-policy-in-an-isolated-worker.md)
 
 ## Config
 

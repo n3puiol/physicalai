@@ -285,7 +285,7 @@ InferenceModel(exported_package)
   → InferenceModel.close() → session.close()
 ```
 
-The session owns framing, deadlines, logs, process failure, and cleanup. The adapter and worker own model operations and observation mapping. Environment modules used for inference must not import Engine or training-only registration.
+The session owns framing, deadlines, logs, process failure, and cleanup. The adapter and worker own model operations and observation mapping. `physicalai.inference.isolated` implements this session for every adapter: `IsolatedWorker` starts the worker with private request/response pipes and `physicalai_inference_worker` as a helper module, exchanges bounded, pickle-free NumPy frames, checks the worker's `hello` against the locked version, and closes the worker on a broken exchange; the worker answers with `physicalai_inference_worker.serve({"load": ..., "predict": ..., "reset": ...})`. The framing and operation dispatch live in Runtime, not in `physicalai.isolate`, which stays protocol-agnostic. Environment modules used for inference must not import Engine or training-only registration.
 
 Every plugin that advertises inference must work on a host **without** `physicalai-train`. In-process adapters remain fine when dependencies are compatible.
 

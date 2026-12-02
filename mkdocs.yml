@@ -37,6 +37,7 @@ nav:
           - Load an Exported Policy: how-to/inference/load-exported-policy.md
           - Use a Manifest: how-to/inference/use-manifest.md
           - Configure Preprocessing and Postprocessing: how-to/inference/configure-pre-post-processing.md
+          - Run a Policy in an Isolated Worker: how-to/inference/run-a-policy-in-an-isolated-worker.md
       - Config:
           - Write Runtime Config: how-to/config/write-runtime-config.md
           - Write Inference Config: how-to/config/write-inference-config.md
