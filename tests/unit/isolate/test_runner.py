@@ -864,67 +864,50 @@ import os
 import subprocess
 import sys
 import protocol_helper
+import pytest
 child = subprocess.run(
     [sys.executable, "-c", "import importlib.util; print(importlib.util.find_spec('protocol_helper') is None)"],
     capture_output=True,
     text=True,
     check=True,
 )
-print(protocol_helper.VALUE, "PHYSICALAI_ISOLATE_HELPERS" in os.environ, child.stdout.strip())
+injected = importlib.util.find_spec("injected_helper") is None
+print(protocol_helper.VALUE, pytest.VALUE, "PHYSICALAI_ISOLATE_HELPERS" in os.environ, child.stdout.strip(), injected)
 """
 
 
 @pytest.mark.parametrize("external", [False, True])
-def test_helpers_are_importable_by_the_entrypoint_only(tmp_path: Path, external: bool) -> None:
-    """Listed helper modules become importable without PYTHONPATH, and not in the worker's subprocesses."""
+def test_helper_modules_are_importable_by_the_worker_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    external: bool,
+) -> None:
+    """Helpers load from files or package resources and win over installed packages.
+
+    Processes the worker starts with a fresh interpreter do not see them, and the host environment cannot add any.
+    """
     target = ExternalInterpreter(sys.executable) if external else _linked_prepared(tmp_path / "prepared")
     helper = tmp_path / "plugin" / "protocol_helper.py"
     helper.parent.mkdir()
     helper.write_text("VALUE = 'helper'\n", encoding="utf-8")
     (helper.parent / "other_module.py").write_text("", encoding="utf-8")
-    entrypoint = tmp_path / "worker.py"
-    entrypoint.write_text(_HELPER_PROBE, encoding="utf-8")
-
-    result = run(target, entrypoint, capture_output=True, helpers=(helper,))
-    session = start(target, entrypoint, stdout=subprocess.PIPE, helpers=(str(helper),))
-    stdout, _ = session.communicate(timeout=10)
-
-    assert result.stdout == b"helper False True\n"
-    assert stdout == result.stdout
-
-
-def test_helpers_cannot_be_added_through_the_host_environment(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    helpers = tmp_path / "helpers"
-    helpers.mkdir()
-    (helpers / "protocol_helper.py").write_text("", encoding="utf-8")
-    entrypoint = tmp_path / "worker.py"
-    entrypoint.write_text(
-        "import importlib.util\nprint(importlib.util.find_spec('protocol_helper') is None)\n", encoding="utf-8"
-    )
-    monkeypatch.setenv("PHYSICALAI_ISOLATE_HELPERS", str(helpers))
-
-    for target in (_linked_prepared(tmp_path / "prepared"), ExternalInterpreter(sys.executable)):
-        assert run(target, entrypoint, capture_output=True).stdout == b"True\n"
-
-
-def test_helpers_win_over_installed_packages_and_come_from_resources(tmp_path: Path) -> None:
     archive = tmp_path / "resources.zip"
     with zipfile.ZipFile(archive, "w") as bundle:
-        bundle.writestr("plugin/pytest.py", "VALUE = 'helper'\n")
+        bundle.writestr("plugin/pytest.py", "VALUE = 'resource'\n")
+    injected = tmp_path / "injected"
+    injected.mkdir()
+    (injected / "injected_helper.py").write_text("", encoding="utf-8")
+    monkeypatch.setenv("PHYSICALAI_ISOLATE_HELPERS", str(injected))
     entrypoint = tmp_path / "worker.py"
-    entrypoint.write_text("import pytest\nprint(pytest.VALUE)\n", encoding="utf-8")
+    entrypoint.write_text(_HELPER_PROBE, encoding="utf-8")
+    helpers = (helper, zipfile.Path(archive, "plugin/pytest.py"))
 
-    result = run(
-        ExternalInterpreter(sys.executable),
-        entrypoint,
-        capture_output=True,
-        helpers=(zipfile.Path(archive, "plugin/pytest.py"),),
-    )
+    result = run(target, entrypoint, capture_output=True, helpers=helpers)
+    session = start(target, entrypoint, stdout=subprocess.PIPE, helpers=(str(helper), helpers[1]))
+    stdout, _ = session.communicate(timeout=10)
 
-    assert result.stdout == b"helper\n"
+    assert result.stdout == b"helper resource False True True\n"
+    assert stdout == result.stdout
 
 
 @pytest.mark.parametrize(
