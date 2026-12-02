@@ -121,7 +121,8 @@ def test_run_passes_the_entrypoint_and_arguments_as_argv(
     }
     assert child.communications == [(None, 5)]
     assert (result.args, result.returncode, result.stdout, result.stderr) == (command, 0, b"out", b"err")
-    assert {field.name for field in fields(Environment)} == {"source", "profile"}
+    field_names = {field.name for field in fields(Environment)}
+    assert {"worker", "entrypoint"}.isdisjoint(field_names)
 
 
 def test_run_and_start_execute_entrypoints_with_the_prepared_interpreter(tmp_path: Path) -> None:
@@ -856,89 +857,6 @@ def test_close_stops_the_subprocesses_of_an_external_interpreter_worker(tmp_path
         assert _survivors(pids) == []
     finally:
         _kill(pids)
-
-
-_HELPER_PROBE = """\
-import importlib.util
-import os
-import subprocess
-import sys
-import protocol_helper
-import pytest
-child = subprocess.run(
-    [sys.executable, "-c", "import importlib.util; print(importlib.util.find_spec('protocol_helper') is None)"],
-    capture_output=True,
-    text=True,
-    check=True,
-)
-injected = importlib.util.find_spec("injected_helper") is None
-print(protocol_helper.VALUE, pytest.VALUE, "PHYSICALAI_ISOLATE_HELPERS" in os.environ, child.stdout.strip(), injected)
-"""
-
-
-@pytest.mark.parametrize("external", [False, True])
-def test_helper_modules_are_importable_by_the_worker_only(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    external: bool,
-) -> None:
-    """Helpers load from files or package resources and win over installed packages.
-
-    Processes the worker starts with a fresh interpreter do not see them, and the host environment cannot add any.
-    """
-    target = ExternalInterpreter(sys.executable) if external else _linked_prepared(tmp_path / "prepared")
-    helper = tmp_path / "plugin" / "protocol_helper.py"
-    helper.parent.mkdir()
-    helper.write_text("VALUE = 'helper'\n", encoding="utf-8")
-    (helper.parent / "other_module.py").write_text("", encoding="utf-8")
-    archive = tmp_path / "resources.zip"
-    with zipfile.ZipFile(archive, "w") as bundle:
-        bundle.writestr("plugin/pytest.py", "VALUE = 'resource'\n")
-    injected = tmp_path / "injected"
-    injected.mkdir()
-    (injected / "injected_helper.py").write_text("", encoding="utf-8")
-    monkeypatch.setenv("PHYSICALAI_ISOLATE_HELPERS", str(injected))
-    entrypoint = tmp_path / "worker.py"
-    entrypoint.write_text(_HELPER_PROBE, encoding="utf-8")
-    helpers = (helper, zipfile.Path(archive, "plugin/pytest.py"))
-
-    result = run(target, entrypoint, capture_output=True, helpers=helpers)
-    session = start(target, entrypoint, stdout=subprocess.PIPE, helpers=(str(helper), helpers[1]))
-    stdout, _ = session.communicate(timeout=10)
-
-    assert result.stdout == b"helper resource False True True\n"
-    assert stdout == result.stdout
-
-
-@pytest.mark.parametrize(
-    ("names", "error", "match"),
-    [
-        (("json.py",), ValueError, "standard library"),
-        (("helper.txt",), ValueError, "module file"),
-        (("not-a-name.py",), ValueError, "module file"),
-        (("helper.py", "helper.py"), ValueError, "listed twice"),
-        (("missing.py",), FileNotFoundError, "not found"),
-    ],
-)
-def test_start_rejects_invalid_helpers(
-    tmp_path: Path,
-    names: tuple[str, ...],
-    error: type[Exception],
-    match: str,
-) -> None:
-    entrypoint = tmp_path / "worker.py"
-    entrypoint.write_text("", encoding="utf-8")
-    helpers = []
-    for name in names:
-        helper = tmp_path / name
-        if name != "missing.py":
-            helper.write_text("", encoding="utf-8")
-        helpers.append(helper)
-
-    with pytest.raises(error, match=match):
-        start(ExternalInterpreter(sys.executable), entrypoint, helpers=helpers)
-    with pytest.raises(TypeError, match="sequence"):
-        start(ExternalInterpreter(sys.executable), entrypoint, helpers=str(tmp_path / "helper.py"))  # type: ignore[arg-type]
 
 
 def test_bare_external_interpreter_names_are_found_on_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

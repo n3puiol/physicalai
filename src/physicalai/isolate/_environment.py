@@ -168,6 +168,7 @@ class UvProvider:
             ValueError: If the cache path or a label is invalid.
         """
         new_labels = None if labels is None else _validate_labels(labels)
+        _, environment = environment.resolve()
         # The configured cache root may be a symbolic link; entries inside it may not.
         cache_root = _cache_root(self.cache_dir)
         if cache_root.exists() and not cache_root.is_dir():
@@ -273,14 +274,20 @@ def _distribution_name(name: str) -> str:
 def prepare(
     environment: Environment,
     *,
+    accelerator: str = "auto",
     provider: Provider | None = None,
     offline: bool = False,
     labels: Mapping[str, str] | None = None,
 ) -> PreparedEnvironment:
     """Prepare or reuse the locked interpreter environment.
 
+    For a multi-profile :class:`Environment`, *accelerator* selects one profile before
+    calling *provider*. When *environment* declares metadata (``name``, ``owner``, or
+    ``distribution``), standard ``env.*`` labels are recorded alongside any caller *labels*.
+
     Args:
-        environment: Project source and sync profile to prepare.
+        environment: Project source and sync profile(s) to prepare.
+        accelerator: Accelerator profile to select for multi-profile environments.
         provider: Environment provider. Defaults to :class:`UvProvider`.
         offline: Prevent network access while materializing and synchronizing.
         labels: Metadata to record with the environment, such as the application that prepared it,
@@ -290,11 +297,39 @@ def prepare(
     Returns:
         The prepared environment.
     """
+    selected, concrete = environment.resolve(accelerator)
+    merged_labels = _merged_environment_labels(environment, concrete, selected, labels)
     selected_provider = UvProvider() if provider is None else provider
-    if labels is None:
+    if merged_labels is None:
         # Providers written before labels existed accept only environment and offline.
-        return selected_provider.prepare(environment, offline=offline)
-    return selected_provider.prepare(environment, offline=offline, labels=labels)
+        return selected_provider.prepare(concrete, offline=offline)
+    return selected_provider.prepare(concrete, offline=offline, labels=merged_labels)
+
+
+def _merged_environment_labels(
+    declared: Environment,
+    concrete: Environment,
+    selected: str | None,
+    caller_labels: Mapping[str, str] | None,
+) -> dict[str, str] | None:
+    auto: dict[str, str] = {}
+    if declared.name is not None or declared.owner is not None or declared.distribution is not None:
+        auto["env.key"] = concrete.key()
+        if declared.name is not None:
+            auto["env.name"] = declared.name
+        if declared.owner is not None:
+            auto["env.owner"] = declared.owner
+        if declared.distribution is not None:
+            auto["env.distribution"] = declared.distribution
+        if selected is not None:
+            auto["env.accelerator"] = selected
+    if not auto and caller_labels is None:
+        return None
+    if not auto:
+        return _validate_labels(caller_labels) if caller_labels is not None else None
+    if caller_labels is not None:
+        auto.update(_validate_labels(caller_labels))
+    return auto
 
 
 def list_prepared(*, cache_dir: Path | None = None) -> list[PreparedEnvironment]:
@@ -395,9 +430,10 @@ def _build_environment(
     _validate_project(project)
     source_provenance = _verify_materialized_source(environment, project, key)
 
+    profile = _concrete_profile(environment)
     # Duck-typed sources only need identity(), materialize(), and provenance().
     verify_lock = getattr(environment.source, "verify_lock", False) is True
-    command = _sync_command(uv, project, environment.profile, offline=offline, verify_lock=verify_lock)
+    command = _sync_command(uv, project, profile, offline=offline, verify_lock=verify_lock)
     child_env = {name: value for name, value in os.environ.items() if name.upper() not in _UV_OVERRIDES}
     child_env["UV_PROJECT_ENVIRONMENT"] = str(root / "venv")
     subprocess.run(  # noqa: S603  # nosec B603  # ruff: ignore[noqa-comments] - fixed uv subcommand, no shell.
@@ -407,12 +443,19 @@ def _build_environment(
         check=True,
         shell=False,
     )
-    prepared = PreparedEnvironment(path=root, key=key, profile=environment.profile, labels=labels)
+    prepared = PreparedEnvironment(path=root, key=key, profile=profile, labels=labels)
     if not prepared.venv.is_dir() or not prepared.python.is_file():
         msg = f"uv did not create a Python environment at {prepared.venv}."
         raise RuntimeError(msg)
     _write_marker(root, environment, key, source_provenance, labels)
     return prepared
+
+
+def _concrete_profile(environment: Environment) -> SyncProfile:
+    if environment.profile is None:
+        msg = "A concrete single-profile Environment is required."
+        raise ValueError(msg)
+    return environment.profile
 
 
 def _verify_materialized_source(environment: Environment, project: Path, key: str) -> dict[str, Any]:
@@ -503,10 +546,11 @@ def _validate_project(project: Path) -> None:
 
 
 def _cached_environment(root: Path, environment: Environment, key: str) -> PreparedEnvironment | None:
+    profile = _concrete_profile(environment)
     marker = _complete_entry_marker(root, key)
-    if marker is None or marker.get("profile") != environment.profile.identity():
+    if marker is None or marker.get("profile") != profile.identity():
         return None
-    return PreparedEnvironment(path=root, key=key, profile=environment.profile, labels=_marker_labels(marker))
+    return PreparedEnvironment(path=root, key=key, profile=profile, labels=_marker_labels(marker))
 
 
 def _listed_environment(root: Path) -> PreparedEnvironment | None:
@@ -609,7 +653,7 @@ def _write_marker(
             "format_version": _MARKER_VERSION,
             "key": key,
             "labels": dict(labels),
-            "profile": environment.profile.identity(),
+            "profile": _concrete_profile(environment).identity(),
             "source": source_provenance,
         },
     )
