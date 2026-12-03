@@ -102,6 +102,30 @@ class PreparedEnvironment:
         """Prepared Python interpreter path."""
         return _python_path(self.venv)
 
+    @property
+    def owner(self) -> str | None:
+        """Owning application or framework recorded as ``env.owner``, if any."""
+        return self.labels.get("env.owner")
+
+    @property
+    def name(self) -> str | None:
+        """Environment name recorded as ``env.name``, if any."""
+        return self.labels.get("env.name")
+
+    @property
+    def accelerator(self) -> str | None:
+        """Canonical accelerator profile recorded as ``env.accelerator``, if any."""
+        return self.labels.get("env.accelerator")
+
+    @property
+    def distribution(self) -> str | None:
+        """Plugin distribution name recorded as ``env.distribution``, if any."""
+        return self.labels.get("env.distribution")
+
+    def size_bytes(self) -> int:
+        """Return total on-disk size in bytes of regular files inside this cached environment."""
+        return sum(entry.stat().st_size for entry in self.path.rglob("*") if not entry.is_symlink() and entry.is_file())
+
 
 class Provider(Protocol):
     """Interface for preparing an environment from a project declaration."""
@@ -315,14 +339,12 @@ def _merged_environment_labels(
     auto: dict[str, str] = {}
     if declared.name is not None or declared.owner is not None or declared.distribution is not None:
         auto["env.key"] = concrete.key()
-        if declared.name is not None:
-            auto["env.name"] = declared.name
+        auto["env.name"] = declared.name or "default"
+        auto["env.accelerator"] = selected or "default"
         if declared.owner is not None:
             auto["env.owner"] = declared.owner
         if declared.distribution is not None:
             auto["env.distribution"] = declared.distribution
-        if selected is not None:
-            auto["env.accelerator"] = selected
     if not auto and caller_labels is None:
         return None
     if not auto:

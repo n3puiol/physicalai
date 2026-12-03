@@ -30,8 +30,8 @@ from ._sources import (
     PublishedPatches,
 )
 from ._types import Environment, SyncProfile
-from ._worker.protocol import ProtocolError
-from ._worker_host import (
+from ._worker import (
+    ProtocolError,
     Worker,
     WorkerCancelledError,
     WorkerError,

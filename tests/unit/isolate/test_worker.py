@@ -326,3 +326,19 @@ def test_json_only_rpc_never_imports_numpy_in_worker(tmp_path: Path) -> None:
     result = call(ExternalInterpreter(sys.executable), script, "check", kwargs={"x": 41})
 
     assert result == {"x": 42, "numpy_loaded": False}
+
+
+def test_worker_can_import_its_own_protocol_and_host_modules_without_collision(tmp_path: Path) -> None:
+    """Isolate's internal ``_worker`` modules must not shadow plugin ``protocol`` or ``host`` modules."""
+    folder = tmp_path / "plugin_worker"
+    folder.mkdir()
+    (folder / "protocol.py").write_text("SENTINEL = 'plugin-protocol'\n", encoding="utf-8")
+    (folder / "host.py").write_text("SENTINEL = 'plugin-host'\n", encoding="utf-8")
+    (folder / "handler.py").write_text(
+        "import host, protocol\ndef check() -> list[str]:\n    return [protocol.SENTINEL, host.SENTINEL]\n",
+        encoding="utf-8",
+    )
+
+    result = call(ExternalInterpreter(sys.executable), folder, "check", handler="handler")
+
+    assert result == ["plugin-protocol", "plugin-host"]

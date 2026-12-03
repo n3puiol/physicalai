@@ -131,6 +131,9 @@ class Environment:
         name: Optional environment name recorded as cache label ``env.name``.
         package: Optional primary distribution installed in the environment (verified against
             ``uv.lock`` by :class:`~physicalai.isolate.Worker`).
+        version_spec: Optional PEP 440 version specifier for :attr:`package` (for example
+            ``">=0.7,<0.8"``), allowing isolated plugins without host framework dependencies to
+            declare supported user-interpreter version ranges.
         owner: Optional owning framework/plugin identifier recorded as cache label ``env.owner``.
         distribution: Optional plugin distribution name recorded as cache label ``env.distribution``.
     """
@@ -140,6 +143,7 @@ class Environment:
     profiles: Mapping[str, SyncProfile] | None = field(default=None, hash=False)
     name: str | None = None
     package: str | None = None
+    version_spec: str | None = None
     owner: str | None = None
     distribution: str | None = None
 
@@ -151,6 +155,7 @@ class Environment:
         profiles: Mapping[str, SyncProfile] | None = None,
         name: str | None = None,
         package: str | None = None,
+        version_spec: str | None = None,
         owner: str | None = None,
         distribution: str | None = None,
     ) -> None:
@@ -158,7 +163,7 @@ class Environment:
 
         Raises:
             TypeError: If *source* or *profile* has an unsupported type.
-            ValueError: If both *profile* and *profiles* are set, or a metadata name is invalid.
+            ValueError: If both *profile* and *profiles* are set, or a metadata field is invalid.
         """
         required_methods = ("identity", "materialize", "provenance")
         if any(not callable(getattr(source, method, None)) for method in required_methods):
@@ -168,6 +173,14 @@ class Environment:
         for value, label in ((name, "name"), (owner, "owner"), (distribution, "distribution")):
             if value is not None and (not isinstance(value, str) or _PROFILE_ITEM_RE.fullmatch(value) is None):
                 msg = f"Invalid environment {label} {value!r}."
+                raise ValueError(msg)
+        if version_spec is not None:
+            if not isinstance(version_spec, str):
+                msg = f"Environment version_spec must be a string, got {type(version_spec).__name__}."
+                raise TypeError(msg)
+            version_spec = version_spec.strip()
+            if not version_spec or any(ord(ch) < 32 for ch in version_spec):  # noqa: PLR2004
+                msg = f"Invalid environment version_spec {version_spec!r}."
                 raise ValueError(msg)
         if profile is not None and profiles is not None:
             msg = "Specify either profile or profiles on Environment, not both."
@@ -188,6 +201,7 @@ class Environment:
         object.__setattr__(self, "profiles", resolved_profiles)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "package", package)
+        object.__setattr__(self, "version_spec", version_spec)
         object.__setattr__(self, "owner", owner)
         object.__setattr__(self, "distribution", distribution)
 
@@ -218,6 +232,7 @@ class Environment:
             profile=self.profiles[selected],
             name=self.name,
             package=self.package,
+            version_spec=self.version_spec,
             owner=self.owner,
             distribution=self.distribution,
         )

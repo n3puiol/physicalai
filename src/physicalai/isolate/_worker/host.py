@@ -23,10 +23,11 @@ from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Self, cast
 
-from ._environment import PreparedEnvironment, locked_version
-from ._runner import ExternalInterpreter, Session, run, start
-from ._sources import _copy_tree
-from ._worker import protocol as _protocol
+from physicalai.isolate._environment import PreparedEnvironment, locked_version  # noqa: PLC2701
+from physicalai.isolate._runner import ExternalInterpreter, Session, run, start  # noqa: PLC2701
+from physicalai.isolate._sources import _copy_tree  # noqa: PLC2701
+
+from . import protocol as _protocol
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence

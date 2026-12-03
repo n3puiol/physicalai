@@ -38,9 +38,24 @@ import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
-# Loaded from this folder when invoked via runpy.run_path(_worker); cached in sys.modules
-# before sys.path is adjusted to the plugin's own worker entrypoint.
-import protocol  # type: ignore[import-not-found]  # pyrefly: ignore[missing-import]
+
+# Load the sibling protocol module directly by file path without registering
+# "protocol" in sys.modules and immediately strip our own _worker directory from
+# sys.path so plugin/framework ``import protocol`` or ``import host`` never collides.
+def _load_protocol() -> Any:  # noqa: ANN401  # ruff: ignore[noqa-comments] - dynamic sibling module load.
+    path = Path(__file__).resolve().with_name("protocol.py")
+    spec = importlib.util.spec_from_file_location("_physicalai_isolate_protocol", path)
+    if spec is None or spec.loader is None:
+        msg = f"Cannot load isolate worker protocol from {path}."
+        raise ImportError(msg)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_protocol = _load_protocol()
+_OWN_DIR = str(Path(__file__).resolve().parent)
+sys.path[:] = [entry for entry in sys.path if entry != _OWN_DIR]
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -229,9 +244,8 @@ def _load_target(entrypoint: Path, handler_spec: str) -> Any:  # noqa: ANN401  #
         ValueError: If a folder entrypoint is missing a handler module name.
         ImportError: If a file entrypoint cannot be loaded.
     """
-    # Remove our own internal _worker directory from sys.path before loading plugin code.
-    own_dir = str(Path(__file__).resolve().parent)
-    sys.path[:] = [entry for entry in sys.path if entry != own_dir]
+    # Ensure our own internal _worker directory stays off sys.path before loading plugin code.
+    sys.path[:] = [entry for entry in sys.path if entry != _OWN_DIR]
 
     module_name, _, attr_name = handler_spec.partition(":")
     if entrypoint.is_dir():
@@ -292,7 +306,7 @@ def _invoke(target: Any, method: str, kwargs: Mapping[str, Any], ctx: _BaseConte
 def _handle_hello(message: Mapping[str, Any]) -> dict[str, Any]:
     identity: dict[str, Any] = {
         "op": "hello_ok",
-        "protocol": protocol.PROTOCOL_VERSION,
+        "protocol": _protocol.PROTOCOL_VERSION,
         "python": platform.python_version(),
     }
     package = message.get("package")
@@ -358,7 +372,7 @@ def _read_commands(
 ) -> None:
     try:
         while True:
-            frame = protocol.read_frame(proto_in)
+            frame = _protocol.read_frame(proto_in)
             if frame is None:
                 commands.put(None)
                 return
@@ -384,7 +398,7 @@ def _serve_rpc(entrypoint: Path, handler_spec: str) -> int:
 
     def send(message: Mapping[str, Any]) -> None:
         with write_lock:
-            protocol.write_frame(proto_out, message)
+            _protocol.write_frame(proto_out, message)
 
     threading.Thread(
         target=_read_commands,

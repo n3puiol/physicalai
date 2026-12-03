@@ -86,11 +86,13 @@ def _automatic_accelerator(allowed: set[str] | None) -> str:
         # A single-profile environment (for example, a CUDA-only upstream lock) has nothing to choose.
         return next(iter(allowed))
     runtime = _torch_accelerators()
-    hardware = _hardware_accelerators()
-    order = ("xpu", "cuda")
-    candidates = [device for device in order if runtime.get(device, False)]
+    candidates = [device for device in ("xpu", "cuda") if runtime.get(device, False)]
     if not candidates:
-        candidates = [device for device in order if device in hardware]
+        hardware = _hardware_accelerators()
+        if isinstance(hardware, (set, frozenset)):
+            candidates = [device for device in ("xpu", "cuda") if device in hardware]
+        else:
+            candidates = list(hardware)
     if allowed is None:
         return candidates[0] if candidates else "cpu"
     for candidate in candidates:
@@ -125,13 +127,32 @@ def _torch_accelerators() -> dict[str, bool]:
     return {"xpu": available("xpu"), "cuda": available("cuda")}
 
 
-def _hardware_accelerators(devices: Path = Path("/sys/bus/pci/devices")) -> set[str]:
-    detected = _pci_gpu_hardware(devices)
+def _smi_gpu_hardware() -> set[str]:
+    detected: set[str] = set()
     if _command_reports_gpu("xpu-smi", ("discovery",), r"\bGPU\s*#?\s*\d+\b"):
         detected.add("xpu")
     if _command_reports_gpu("nvidia-smi", ("-L",), r"\bGPU\s+\d+\s*:"):
         detected.add("cuda")
     return detected
+
+
+def _hardware_accelerators(devices: Path = Path("/sys/bus/pci/devices")) -> tuple[str, ...]:
+    """Return detected hardware accelerators in preference order.
+
+    Verified compute drivers (``xpu-smi``, ``nvidia-smi``) take precedence over
+    bare PCI display enumeration so an Intel CPU's integrated display adapter
+    does not shadow a discrete NVIDIA GPU. When neither CLI tool is installed,
+    PCI display devices are used as a fallback (preferring discrete NVIDIA over
+    unverified Intel display adapters when both are present).
+
+    Returns:
+        Canonical accelerator names ordered by preference.
+    """
+    verified = _smi_gpu_hardware()
+    if verified:
+        return tuple(device for device in ("xpu", "cuda") if device in verified)
+    pci = _pci_gpu_hardware(devices)
+    return tuple(device for device in ("cuda", "xpu") if device in pci)
 
 
 def _pci_gpu_hardware(devices: Path) -> set[str]:
