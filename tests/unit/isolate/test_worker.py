@@ -260,6 +260,70 @@ def test_worker_run_subprocess_reports_json_progress_and_stops_on_cancel(tmp_pat
     assert time.monotonic() - started < 10.0
 
 
+def test_worker_run_subprocess_parse_line_and_total_extraction(tmp_path: Path) -> None:
+    """Custom parse_line extracts regex progress, and 'total' never leaks into metrics."""
+    emitter = (
+        "import json, sys\n"
+        "print('noise line ignored', flush=True)\n"
+        "print(json.dumps({'step': 1, 'total': 10, 'loss': 0.5, 'lr': 1e-3}), flush=True)\n"
+        "print(json.dumps({'step': 2, 'total': True, 'loss': 0.25}), flush=True)\n"
+        "print(json.dumps({'step': 3, 'loss': 0.1, 'skip': True}), flush=True)\n"
+        "print('step=4/20 loss=0.05 acc=0.9', flush=True)\n"
+        "print('step=5 loss=0.02', flush=True)\n"
+    )
+    script = tmp_path / "parse_worker.py"
+    script.write_text(
+        "import re\n"
+        f"EMITTER = {emitter!r}\n"
+        "PATTERN = re.compile(r'step=(?P<step>\\d+)(?:/(?P<total>\\d+))?\\s+loss=(?P<loss>[0-9.]+)(?:\\s+acc=(?P<acc>[0-9.]+))?')\n"
+        "def run_json(ctx):\n"
+        "    ctx.run_subprocess(\n"
+        "        ['python', '-c', EMITTER],\n"
+        "        total=99,\n"
+        "        is_progress=lambda rec: not rec.get('skip'),\n"
+        "    )\n"
+        "    return {'ok': True}\n"
+        "def _parse_regex(line):\n"
+        "    match = PATTERN.search(line)\n"
+        "    if match is None:\n"
+        "        return None\n"
+        "    return {\n"
+        "        k: int(v) if k in {'step', 'total'} else float(v)\n"
+        "        for k, v in match.groupdict().items()\n"
+        "        if v is not None\n"
+        "    }\n"
+        "def run_regex(ctx):\n"
+        "    ctx.run_subprocess(['python', '-c', EMITTER], total=50, parse_line=_parse_regex)\n"
+        "    return {'ok': True}\n",
+        encoding="utf-8",
+    )
+
+    json_events: list[dict[str, Any]] = []
+    assert call(
+        ExternalInterpreter(sys.executable),
+        script,
+        "run_json",
+        on_event=lambda name, data: json_events.append(data) if name == "progress" else None,
+    ) == {"ok": True}
+    assert json_events == [
+        {"step": 1, "total": 10, "metrics": {"loss": 0.5, "lr": 1e-3}},
+        # bool 'total' is ignored (falls back to caller total=99) and still excluded from metrics.
+        {"step": 2, "total": 99, "metrics": {"loss": 0.25}},
+    ]
+
+    regex_events: list[dict[str, Any]] = []
+    assert call(
+        ExternalInterpreter(sys.executable),
+        script,
+        "run_regex",
+        on_event=lambda name, data: regex_events.append(data) if name == "progress" else None,
+    ) == {"ok": True}
+    assert regex_events == [
+        {"step": 4, "total": 20, "metrics": {"loss": 0.05, "acc": 0.9}},
+        {"step": 5, "total": 50, "metrics": {"loss": 0.02}},
+    ]
+
+
 def test_worker_folder_entrypoint_from_zip_isolates_sibling_modules(tmp_path: Path) -> None:
     archive = tmp_path / "plugin.zip"
     with zipfile.ZipFile(archive, "w") as bundle:
