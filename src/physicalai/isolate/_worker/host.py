@@ -139,9 +139,7 @@ class Worker:
         if expected_version is None and package is not None and isinstance(target, PreparedEnvironment):
             expected_version = locked_version(target.project, package)
 
-        variables = dict(os.environ if env is None else env)
-        if isinstance(target, PreparedEnvironment) and _PROJECT_ENV not in variables:
-            variables[_PROJECT_ENV] = str(target.project)
+        variables = _worker_variables(target, env)
 
         self._lock = threading.Lock()
         self._call_id = 0
@@ -573,9 +571,7 @@ def run_handler(
     Returns:
         Process exit status.
     """
-    variables = dict(os.environ if env is None else env)
-    if isinstance(target, PreparedEnvironment) and _PROJECT_ENV not in variables:
-        variables[_PROJECT_ENV] = str(target.project)
+    variables = _worker_variables(target, env)
     with _stage_worker_entrypoint(entrypoint) as staged:
         completed = run(
             target,
@@ -610,9 +606,7 @@ def run_command(
     if not command:
         msg = "A command must not be empty."
         raise ValueError(msg)
-    variables = dict(os.environ if env is None else env)
-    if isinstance(target, PreparedEnvironment) and _PROJECT_ENV not in variables:
-        variables[_PROJECT_ENV] = str(target.project)
+    variables = _worker_variables(target, env)
     completed = run(
         target,
         _WORKER_ENTRYPOINT,
@@ -713,6 +707,16 @@ def _stop_worker(
         if stderr_thread is not None:
             stderr_thread.join(timeout=1.0)
         resources_stack.close()
+
+
+def _worker_variables(
+    target: PreparedEnvironment | ExternalInterpreter,
+    env: Mapping[str, str] | None,
+) -> dict[str, str]:
+    variables = dict(os.environ if env is None else env)
+    if _PROJECT_ENV not in variables and target.project is not None:
+        variables[_PROJECT_ENV] = str(target.project)
+    return variables
 
 
 def _norm_name(name: str) -> str:

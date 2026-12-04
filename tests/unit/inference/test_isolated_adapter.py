@@ -15,10 +15,12 @@ import pytest
 from physicalai import isolate
 from physicalai.inference.adapters.isolated import (
     IsolatedRuntimeAdapter,
+    LoadPlan,
     ResetCallback,
     environment_record,
     require_environment,
 )
+from physicalai.inference.utils import ModalityIoSpec
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -426,3 +428,92 @@ def test_offline_flag_forwarded_to_env_prepare(tmp_path: Path) -> None:
         adapter.load(artifact)
 
     assert seen_calls == [("cpu", True)]
+
+
+def test_load_plan_single_pass_io_seed_project_and_atomic_rollback(tmp_path: Path) -> None:
+    """prepare_load runs once, forwards project/seed/io, and failed reload preserves prior state."""
+    proj = _make_bundled_project(tmp_path / "proj")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    worker_script = tmp_path / "vla_worker.py"
+    worker_script.write_text(
+        "import os\n"
+        "import numpy as np\n"
+        "class VLAServer:\n"
+        "    def __init__(self):\n"
+        "        self.tag = ''\n"
+        "    def load(self, tag: str, fail: bool = False):\n"
+        "        if fail:\n"
+        "            raise ValueError('bad reload')\n"
+        "        self.tag = tag\n"
+        "        return {'tag': tag, 'project': os.environ.get('PHYSICALAI_WORKER_PROJECT')}\n"
+        "    def predict(self, video: dict, state: dict, task: str, seed: int | None = None):\n"
+        "        val = float(seed if seed is not None else 0)\n"
+        "        return {'actions': {'arm': np.full((2, 2), val, dtype=np.float32)}}\n"
+        "    def reset(self):\n"
+        "        return None\n",
+        encoding="utf-8",
+    )
+    env = isolate.Environment(source=isolate.BundledProject(proj), name="vla", package="numpy")
+    io_a = ModalityIoSpec(cameras={"cam": "front"}, state={"s": (0, 2)}, action={"arm": (0, 2)})
+    io_b = ModalityIoSpec(cameras={"cam": "wrist"}, state={"s": (0, 2)}, action={"arm": (0, 2)})
+    plan_calls = 0
+
+    class PlanAdapter(IsolatedRuntimeAdapter):
+        entrypoint: ClassVar[Path] = worker_script
+        handler: ClassVar[str | None] = "VLAServer"
+        video_batch_axis: ClassVar[bool] = True
+        single_camera_fallback: ClassVar[bool] = True
+
+        def prepare_load(self, artifact: Path) -> LoadPlan:
+            nonlocal plan_calls
+            plan_calls += 1
+            is_bad = artifact.name == "bad"
+            return LoadPlan(
+                env=env,
+                load_kwargs={"tag": artifact.name, "fail": is_bad},
+                descriptor={"name": artifact.name},
+                io=io_b if is_bad else io_a,
+            )
+
+    adapter = PlanAdapter(interpreter=sys.executable, project=checkout, seed=100)
+    obs = {"images": np.zeros((4, 4, 3), dtype=np.uint8), "state": np.zeros(2, dtype=np.float32), "task": "pick"}
+    try:
+        adapter.load(tmp_path / "good")
+        assert plan_calls == 1
+        assert adapter.descriptor == {"name": "good"}
+        assert adapter.io == io_a
+        assert adapter.model == {"tag": "good", "project": str(checkout)}
+        assert adapter.next_seed() == 100
+
+        out0 = adapter.predict(obs)["action"]
+        out1 = adapter.predict(obs)["action"]
+        assert out0.shape == (1, 2, 2)
+        assert float(out0[0, 0, 0]) == 100.0
+        assert float(out1[0, 0, 0]) == 101.0
+
+        # Failed reload must preserve old worker, descriptor, io, and _calls!
+        with pytest.raises(RuntimeError, match="bad reload"):
+            adapter.load(tmp_path / "bad")
+        assert plan_calls == 2
+        assert adapter.descriptor == {"name": "good"}
+        assert adapter.io == io_a
+        assert adapter.next_seed() == 102
+
+        # Reset zeroes _calls so seed replays from 100.
+        adapter.reset()
+        assert adapter.next_seed() == 100
+        out_reset = adapter.predict(obs)["action"]
+        np.testing.assert_array_equal(out_reset, out0)
+    finally:
+        adapter.close()
+    assert adapter.descriptor is None
+    assert adapter.io is None
+
+
+def test_default_environment_raises_not_implemented(tmp_path: Path) -> None:
+    class BareAdapter(IsolatedRuntimeAdapter):
+        entrypoint: ClassVar[Path] = tmp_path / "worker.py"
+
+    with pytest.raises(NotImplementedError, match="prepare_load"):
+        BareAdapter().load(tmp_path / "artifact")

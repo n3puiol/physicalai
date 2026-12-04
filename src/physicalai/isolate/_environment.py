@@ -14,6 +14,7 @@ import subprocess  # noqa: S404  # nosec B404  # ruff: ignore[noqa-comments] - u
 import sys
 import tempfile
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -33,7 +34,7 @@ else:
     _msvcrt = None
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Callable, Generator, Iterable
 
     # nosemgrep: python.lang.compatibility.python37.python37-compatibility-importlib2 - Runtime requires Python 3.11+.
     from importlib.resources.abc import Traversable
@@ -779,4 +780,90 @@ def _python_path(venv: Path) -> Path:
     return venv / "bin" / "python"
 
 
-__all__ = ["PreparedEnvironment", "Provider", "UvProvider", "list_prepared", "prepare", "remove_prepared"]
+def environment_record(
+    env: Environment,
+    accelerator: str | None = None,
+    *,
+    include_source: bool = False,
+) -> dict[str, Any]:
+    """Return a JSON-serializable descriptor for embedding in exported packages or run records.
+
+    Args:
+        env: Environment declaration to record.
+        accelerator: Explicit accelerator profile when *env* declares multiple profiles.
+        include_source: When ``True``, also include ``"framework"`` (when :attr:`Environment.owner`
+            is set) and ``"source"`` (``env.source.provenance()``).
+
+    Returns:
+        Mapping containing ``"name"`` and SHA-256 ``"key"``, plus optional provenance fields.
+    """
+    record: dict[str, Any] = {"name": env.name or "default", "key": env.key(accelerator)}
+    if include_source:
+        if env.owner is not None:
+            record["framework"] = env.owner
+        record["source"] = env.source.provenance()
+    return record
+
+
+def require_environment(
+    record: Mapping[str, Any],
+    declared: Iterable[Environment],
+) -> Environment:
+    """Resolve a saved ``{"name", "key"}`` record against declared environments.
+
+    Checks every declared profile's :meth:`~physicalai.isolate.Environment.key`
+    before any ``uv`` preparation occurs and returns the concrete single-profile
+    :class:`~physicalai.isolate.Environment`.
+
+    Args:
+        record: Saved descriptor mapping containing ``"name"`` and ``"key"``.
+        declared: Candidate environments declared by the plugin.
+
+    Returns:
+        The matching concrete single-profile :class:`~physicalai.isolate.Environment`.
+
+    Raises:
+        TypeError: If *record* is not a mapping.
+        ValueError: If *record* is malformed or no declared profile matches ``(name, key)``.
+    """
+    if not isinstance(record, Mapping):
+        msg = "Environment record must be a mapping with 'name' and 'key'."
+        raise TypeError(msg)
+    wanted_name = record.get("name")
+    wanted_key = record.get("key")
+    if not isinstance(wanted_name, str) or not wanted_name or not isinstance(wanted_key, str) or not wanted_key:
+        msg = f"Environment record must contain non-empty string 'name' and 'key', got {dict(record)!r}."
+        raise ValueError(msg)
+
+    declared_names: list[str] = []
+    for env in declared:
+        env_name = env.name or "default"
+        declared_names.append(env_name)
+        if env_name != wanted_name:
+            continue
+        if env.profiles is None:
+            if env.key() == wanted_key:
+                return env
+        else:
+            for accel in env.accelerators:
+                if env.key(accel) == wanted_key:
+                    return env.for_accelerator(accel)
+
+    available = ", ".join(sorted(set(declared_names))) or "<none>"
+    msg = (
+        f"Exported environment {wanted_name!r} (key {wanted_key[:12]}...) does not match any "
+        f"declared environment profile (available: {available})."
+    )
+    raise ValueError(msg)
+
+
+__all__ = [
+    "PreparedEnvironment",
+    "Provider",
+    "UvProvider",
+    "environment_record",
+    "list_prepared",
+    "prepare",
+    "remove_prepared",
+    "require_environment",
+]

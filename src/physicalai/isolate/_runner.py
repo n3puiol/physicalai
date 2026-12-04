@@ -129,21 +129,29 @@ class ExternalInterpreter:
 
     Attributes:
         python: Absolute path to the Python executable.
+        project: Optional project checkout directory exposed to workers via
+            ``PHYSICALAI_WORKER_PROJECT``.
     """
 
     python: Path
+    project: Path | None = None
 
-    def __init__(self, python: str | os.PathLike[str]) -> None:
-        """Store the interpreter as an absolute path.
+    def __init__(
+        self,
+        python: str | os.PathLike[str],
+        project: str | os.PathLike[str] | None = None,
+    ) -> None:
+        """Store the interpreter as an absolute path and normalize optional *project*.
 
         Args:
             python: Path to the Python executable, such as ``sys.executable`` or a command-line
                 value. ``~`` is expanded; a bare name such as ``python3`` is looked up on ``PATH``,
                 as a shell would; and a relative path is made absolute against the current
                 directory, so a session's ``cwd`` does not change it.
+            project: Optional project checkout path normalized via ``expanduser()``.
 
         Raises:
-            ValueError: If the path is empty.
+            ValueError: If *python* or a non-``None`` *project* path is empty.
         """
         name = os.fspath(python)
         if not name:
@@ -152,9 +160,17 @@ class ExternalInterpreter:
         if Path(name).name == name and name not in {".", "..", "~"}:
             # A name not found on PATH stays relative and fails at launch, like a missing path.
             python = shutil.which(name) or name
+        resolved_project: Path | None = None
+        if project is not None:
+            project_name = os.fspath(project)
+            if not project_name:
+                msg = "External interpreter project path cannot be empty."
+                raise ValueError(msg)
+            resolved_project = Path(project_name).expanduser()
         # absolute(), not resolve(): following a venv's bin/python symlink would run the base
         # interpreter without the venv.
         object.__setattr__(self, "python", Path(python).expanduser().absolute())
+        object.__setattr__(self, "project", resolved_project)
 
 
 class Session:

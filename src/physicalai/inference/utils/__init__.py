@@ -3,6 +3,22 @@
 
 """Inference utility helpers."""
 
-from physicalai.inference.utils.observation import extract_images, extract_task, to_hwc_uint8
+from physicalai.inference.utils.observation import (
+    ModalityIoSpec,
+    extract_images,
+    extract_task,
+    pack_action_chunk,
+    split_observation,
+    to_hwc_uint8,
+)
+from physicalai.inference.utils.paths import contained_path
 
-__all__ = ["extract_images", "extract_task", "to_hwc_uint8"]
+__all__ = [
+    "ModalityIoSpec",
+    "contained_path",
+    "extract_images",
+    "extract_task",
+    "pack_action_chunk",
+    "split_observation",
+    "to_hwc_uint8",
+]

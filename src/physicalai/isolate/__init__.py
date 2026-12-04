@@ -14,10 +14,12 @@ from ._environment import (
     PreparedEnvironment,
     Provider,
     UvProvider,
+    environment_record,
     list_prepared,
     locked_version,
     prepare,
     remove_prepared,
+    require_environment,
 )
 from ._runner import ExternalInterpreter, Session, run, start
 from ._sources import (
@@ -63,10 +65,12 @@ __all__ = [
     "WorkerProtocolError",
     "call",
     "canonical_accelerator",
+    "environment_record",
     "list_prepared",
     "locked_version",
     "prepare",
     "remove_prepared",
+    "require_environment",
     "resolve_accelerator",
     "run",
     "run_command",

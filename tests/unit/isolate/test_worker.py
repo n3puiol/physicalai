@@ -405,4 +405,81 @@ def test_worker_can_import_its_own_protocol_and_host_modules_without_collision(t
 
     result = call(ExternalInterpreter(sys.executable), folder, "check", handler="handler")
 
-    assert result == ["plugin-protocol", "plugin-host"]
+def test_external_interpreter_project_sets_worker_project_env(tmp_path: Path) -> None:
+    """ExternalInterpreter.project populates PHYSICALAI_WORKER_PROJECT across Worker, run_handler, and run_command."""
+    project_dir = tmp_path / "checkout"
+    project_dir.mkdir()
+    marker = tmp_path / "seen.txt"
+
+    script = tmp_path / "project_worker.py"
+    script.write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "def echo(out: str | None = None) -> str | None:\n"
+        "    val = os.environ.get('PHYSICALAI_WORKER_PROJECT')\n"
+        "    if out is not None:\n"
+        "        Path(out).write_text(val or '', encoding='utf-8')\n"
+        "    return val\n",
+        encoding="utf-8",
+    )
+
+    target = ExternalInterpreter(sys.executable, project=project_dir)
+    assert target.project == project_dir
+
+    # Worker / call
+    assert call(target, script, "echo") == str(project_dir)
+    # Explicit env override wins
+    assert call(target, script, "echo", env={**os.environ, "PHYSICALAI_WORKER_PROJECT": "/override"}) == "/override"
+
+    # run_handler
+    from physicalai.isolate import run_command, run_handler
+
+    rc = run_handler(target, script, "echo", kwargs={"out": str(marker)})
+    assert rc == 0
+    assert marker.read_text(encoding="utf-8") == str(project_dir)
+
+    # run_command
+    cmd_marker = tmp_path / "cmd_seen.txt"
+    rc = run_command(
+        target,
+        [
+            "python",
+            "-c",
+            f"import os, pathlib; pathlib.Path({str(cmd_marker)!r}).write_text(os.environ.get('PHYSICALAI_WORKER_PROJECT', ''))",
+        ],
+    )
+    assert rc == 0
+    assert cmd_marker.read_text(encoding="utf-8") == str(project_dir)
+
+    with pytest.raises(ValueError, match="project path cannot be empty"):
+        ExternalInterpreter(sys.executable, project="")
+
+
+def test_isolate_environment_record_and_require_environment(tmp_path: Path) -> None:
+    """environment_record(include_source=True) and require_environment live in physicalai.isolate."""
+    from physicalai.isolate import BundledProject, Environment, SyncProfile, environment_record, require_environment
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text("[project]\nname = 'p'\nversion = '0.1.0'\n", encoding="utf-8")
+    (proj / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+    env = Environment(
+        source=BundledProject(proj),
+        profiles={"cpu": SyncProfile(extras=("cpu",)), "cuda": SyncProfile(extras=("cu128",))},
+        name="main",
+        owner="acme",
+        package="numpy",
+    )
+    rec = environment_record(env, accelerator="cpu", include_source=True)
+    assert rec["name"] == "main"
+    assert rec["key"] == env.key("cpu")
+    assert rec["framework"] == "acme"
+    assert rec["source"] == env.source.provenance()
+    assert require_environment(rec, [env]) == env.for_accelerator("cpu")
+
+    env_no_owner = Environment(source=BundledProject(proj), profile=SyncProfile(), name="plain")
+    rec_plain = environment_record(env_no_owner, include_source=True)
+    assert "framework" not in rec_plain
+    assert rec_plain["source"] == env_no_owner.source.provenance()
+

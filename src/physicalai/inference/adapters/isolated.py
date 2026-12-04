@@ -11,8 +11,8 @@ torch-free edge deployments and non-isolated adapters never pull in
 from __future__ import annotations
 
 import os
-from abc import abstractmethod
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -21,10 +21,10 @@ from loguru import logger
 from physicalai import isolate
 from physicalai.inference.adapters.base import RuntimeAdapter
 from physicalai.inference.callbacks.base import Callback
+from physicalai.inference.utils.observation import ModalityIoSpec, pack_action_chunk, split_observation
+from physicalai.isolate import environment_record, require_environment
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
     # nosemgrep: python.lang.compatibility.python37.python37-compatibility-importlib2 - Runtime requires Python 3.11+.
     from importlib.resources.abc import Traversable
 
@@ -40,89 +40,49 @@ def _device_accelerator(device: str) -> str:
     return base if base in _KNOWN_ACCELERATORS else "auto"
 
 
-def environment_record(env: isolate.Environment, accelerator: str | None = None) -> dict[str, str]:
-    """Return a ``{"name", "key"}`` descriptor for embedding in exported packages.
+@dataclass(frozen=True)
+class LoadPlan:
+    """Single-pass plan produced by :meth:`IsolatedRuntimeAdapter.prepare_load`.
 
-    Args:
-        env: Environment declaration to record.
-        accelerator: Explicit accelerator profile when *env* declares multiple profiles.
-
-    Returns:
-        Mapping containing the environment's ``name`` and SHA-256 ``key``.
+    Attributes:
+        env: Environment declaration required to serve the artifact.
+        load_kwargs: Keyword arguments forwarded to the worker's ``load`` handler.
+        worker_env: Optional environment variables merged into the worker process.
+        descriptor: Optional validated artifact descriptor committed atomically on load.
+        io: Optional modality I/O specification enabling built-in observation/action packing.
     """
-    return {"name": env.name or "default", "key": env.key(accelerator)}
 
-
-def require_environment(
-    record: Mapping[str, Any],
-    declared: Iterable[isolate.Environment],
-) -> isolate.Environment:
-    """Resolve an exported ``{"name", "key"}`` record against declared environments.
-
-    Checks every declared profile's :meth:`~physicalai.isolate.Environment.key`
-    before any ``uv`` preparation occurs and returns the concrete single-profile
-    :class:`~physicalai.isolate.Environment`.
-
-    Args:
-        record: Saved descriptor mapping containing ``"name"`` and ``"key"``.
-        declared: Candidate environments declared by the plugin.
-
-    Returns:
-        The matching concrete single-profile :class:`~physicalai.isolate.Environment`.
-
-    Raises:
-        TypeError: If *record* is not a mapping.
-        ValueError: If *record* is malformed or no declared profile matches ``(name, key)``.
-    """
-    if not isinstance(record, Mapping):
-        msg = "Environment record must be a mapping with 'name' and 'key'."
-        raise TypeError(msg)
-    wanted_name = record.get("name")
-    wanted_key = record.get("key")
-    if not isinstance(wanted_name, str) or not wanted_name or not isinstance(wanted_key, str) or not wanted_key:
-        msg = f"Environment record must contain non-empty string 'name' and 'key', got {dict(record)!r}."
-        raise ValueError(msg)
-
-    declared_names: list[str] = []
-    for env in declared:
-        env_name = env.name or "default"
-        declared_names.append(env_name)
-        if env_name != wanted_name:
-            continue
-        if env.profiles is None:
-            if env.key() == wanted_key:
-                return env
-        else:
-            for accel in env.accelerators:
-                if env.key(accel) == wanted_key:
-                    return env.for_accelerator(accel)
-
-    available = ", ".join(sorted(set(declared_names))) or "<none>"
-    msg = (
-        f"Exported environment {wanted_name!r} (key {wanted_key[:12]}...) does not match any "
-        f"declared environment profile (available: {available})."
-    )
-    raise ValueError(msg)
+    env: isolate.Environment
+    load_kwargs: dict[str, Any]
+    worker_env: Mapping[str, str] | None = None
+    descriptor: Any = None
+    io: ModalityIoSpec | None = None
 
 
 class IsolatedRuntimeAdapter(RuntimeAdapter):
     """Base :class:`RuntimeAdapter` that hosts a policy inside a :class:`physicalai.isolate.Worker`.
 
-    Subclasses set :attr:`entrypoint` (and optionally :attr:`handler`) and implement
-    :meth:`environment`. Simple plugins only need those declarations; complex plugins
-    can override :meth:`load_kwargs`, :meth:`worker_env`, :meth:`prepare_inputs`,
-    :meth:`format_outputs`, and :meth:`on_loaded`, or compose :meth:`open_worker`,
-    :meth:`attach_worker`, and :meth:`call` directly.
+    Subclasses set :attr:`entrypoint` (and optionally :attr:`handler`) and implement either
+    :meth:`prepare_load` (recommended for descriptor-driven packages) or :meth:`environment`.
+    When :attr:`LoadPlan.io` is set, :meth:`prepare_inputs` and :meth:`format_outputs`
+    automatically convert Runtime observations and pack action chunks according to the
+    class-level observation/action flags and deterministic :meth:`next_seed` counter.
     """
 
     entrypoint: ClassVar[str | os.PathLike[str] | Traversable]
     handler: ClassVar[str | None] = None
+    video_batch_axis: ClassVar[bool] = False
+    single_camera_fallback: ClassVar[bool] = False
+    strict_unit_float: ClassVar[bool] = False
+    strict_finite: ClassVar[bool] = False
 
     def __init__(
         self,
         device: str = "auto",
         *,
         interpreter: str | Path | None = None,
+        project: str | Path | None = None,
+        seed: int | None = None,
         offline: bool = False,
         **kwargs: Any,  # noqa: ANN401  # ruff: ignore[noqa-comments] - forwarded to RuntimeAdapter.
     ) -> None:
@@ -131,18 +91,33 @@ class IsolatedRuntimeAdapter(RuntimeAdapter):
         Args:
             device: Target inference device (for example ``"auto"``, ``"cpu"``, ``"cuda"``).
             interpreter: Optional user-managed Python interpreter path bypassing ``uv`` preparation.
+            project: Optional project checkout passed to :class:`~physicalai.isolate.ExternalInterpreter`.
+            seed: Optional base seed; :meth:`next_seed` yields ``seed + n`` for the n-th call since reset.
             offline: Forward ``offline=True`` to :meth:`~physicalai.isolate.Environment.prepare`.
             **kwargs: Extra backend-specific configuration stored in :attr:`config`.
         """
         super().__init__(device, **kwargs)
         self._interpreter: str | Path | None = interpreter
+        self._project: str | Path | None = project
+        self._seed: int | None = seed
         self._offline: bool = offline
         self._worker: isolate.Worker | None = None
         self.model_path: Path | None = None
+        self.descriptor: Any = None
+        self.io: ModalityIoSpec | None = None
+        self._calls: int = 0
 
-    @abstractmethod
     def environment(self, artifact: Path) -> isolate.Environment:
-        """Return the :class:`~physicalai.isolate.Environment` required to serve *artifact*."""
+        """Return the :class:`~physicalai.isolate.Environment` required to serve *artifact*.
+
+        Subclasses must override either :meth:`prepare_load` or :meth:`environment`.
+
+        Raises:
+            NotImplementedError: If neither :meth:`prepare_load` nor :meth:`environment` is overridden.
+        """
+        del artifact
+        msg = f"{type(self).__name__} must override prepare_load() or environment()."
+        raise NotImplementedError(msg)
 
     def load_kwargs(self, artifact: Path) -> dict[str, Any]:
         """Build keyword arguments passed to the worker's ``load`` handler.
@@ -156,27 +131,77 @@ class IsolatedRuntimeAdapter(RuntimeAdapter):
         """Return extra environment variables merged into the worker process environment."""
         return None
 
-    def prepare_inputs(self, inputs: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR6301  # ruff: ignore[noqa-comments] - subclass hook.
+    def prepare_load(self, artifact: Path) -> LoadPlan:
+        """Resolve environment, worker variables, load kwargs, and metadata in a single pass.
+
+        The default implementation delegates to :meth:`environment`, :meth:`worker_env`,
+        and :meth:`load_kwargs` so simpler subclasses keep working unchanged.
+
+        Returns:
+            A :class:`LoadPlan` describing how to launch and load *artifact*.
+        """
+        return LoadPlan(
+            env=self.environment(artifact),
+            load_kwargs=self.load_kwargs(artifact),
+            worker_env=self.worker_env(artifact),
+        )
+
+    def next_seed(self) -> int | None:
+        """Return the deterministic seed for the next prediction, or ``None`` if unseeded."""
+        return None if self._seed is None else self._seed + self._calls
+
+    def prepare_inputs(self, inputs: dict[str, Any]) -> dict[str, Any]:
         """Transform adapter inputs into keyword arguments for the worker's ``predict`` handler.
+
+        When :attr:`io` is populated, splits observations via
+        :func:`~physicalai.inference.utils.observation.split_observation` and attaches
+        ``"seed"`` when :meth:`next_seed` is not ``None``.
 
         Returns:
             Keyword arguments unpacked into ``worker.call("predict", ...)``.
         """
+        if self.io is not None:
+            kwargs = split_observation(
+                inputs,
+                self.io,
+                video_batch_axis=self.video_batch_axis,
+                single_camera_fallback=self.single_camera_fallback,
+                strict_unit_float=self.strict_unit_float,
+            )
+            seed = self.next_seed()
+            if seed is not None:
+                kwargs["seed"] = seed
+            return kwargs
         return {"inputs": inputs}
 
-    def format_outputs(self, result: Any) -> dict[str, np.ndarray]:  # noqa: ANN401, PLR6301  # ruff: ignore[noqa-comments] - subclass hook.
+    def format_outputs(self, result: Any) -> dict[str, np.ndarray]:  # noqa: ANN401  # ruff: ignore[noqa-comments] - subclass hook.
         """Convert the worker's ``predict`` return value into an output dict.
+
+        When :attr:`io` is populated, packs ``result["actions"]`` via
+        :func:`~physicalai.inference.utils.observation.pack_action_chunk` and increments
+        the deterministic seed call counter.
 
         Returns:
             Dictionary mapping output names to NumPy arrays.
 
         Raises:
-            TypeError: If the worker did not return a mapping.
+            TypeError: If the worker did not return the expected mapping.
         """
+        if self.io is not None:
+            if not isinstance(result, Mapping) or "actions" not in result:
+                msg = f"Isolated worker predict() must return a mapping with 'actions', got {type(result).__name__}."
+                raise TypeError(msg)
+            action = pack_action_chunk(result["actions"], self.io, strict_finite=self.strict_finite)
+            self._calls += 1
+            return {"action": action}
         if isinstance(result, Mapping):
+            self._calls += 1
             return dict(result)
         msg = f"Isolated worker predict() must return a mapping, got {type(result).__name__}."
         raise TypeError(msg)
+
+    def validate_loaded(self, plan: LoadPlan, info: Any) -> None:  # noqa: ANN401  # ruff: ignore[noqa-comments] - subclass hook.
+        """Optional hook receiving *plan* and worker load metadata before atomic swap."""
 
     def on_loaded(self, artifact: Path, info: Any) -> None:  # noqa: ANN401  # ruff: ignore[noqa-comments] - subclass hook.
         """Optional hook called after ``worker.call("load", ...)`` succeeds and before swap."""
@@ -205,7 +230,7 @@ class IsolatedRuntimeAdapter(RuntimeAdapter):
                 self._interpreter,
                 env.name or "default",
             )
-            target = isolate.ExternalInterpreter(self._interpreter)
+            target = isolate.ExternalInterpreter(self._interpreter, project=self._project)
         else:
             target = env.prepare(accelerator, offline=self._offline)
         worker_env = None if not extra_env else {**os.environ, **extra_env}
@@ -225,12 +250,17 @@ class IsolatedRuntimeAdapter(RuntimeAdapter):
         *,
         model_path: Path,
         load_info: Any = None,  # noqa: ANN401  # ruff: ignore[noqa-comments] - arbitrary worker load metadata.
+        descriptor: Any = None,  # noqa: ANN401  # ruff: ignore[noqa-comments] - arbitrary artifact descriptor.
+        io: ModalityIoSpec | None = None,
     ) -> None:
-        """Atomically swap in *worker* and close any previously attached worker."""
+        """Atomically swap in *worker* and associated metadata, closing any previous worker."""
         previous = self._worker
         self._worker = worker
         self.model_path = Path(model_path)
         self.model = load_info
+        self.descriptor = descriptor
+        self.io = io
+        self._calls = 0
         if previous is not None and previous is not worker:
             previous.close()
 
@@ -249,29 +279,42 @@ class IsolatedRuntimeAdapter(RuntimeAdapter):
         return self._invoke_worker(self._worker, method, **kwargs)
 
     def load(self, model_path: Path | str) -> None:
-        """Resolve the artifact's environment, start a worker, load the policy, and swap atomically."""
+        """Resolve the artifact's plan, start a worker, load the policy, and swap atomically."""
         artifact = Path(model_path)
-        env = self.environment(artifact)
-        extra_env = self.worker_env(artifact)
-        worker = self.open_worker(env, accelerator=_device_accelerator(self.device), extra_env=extra_env)
+        plan = self.prepare_load(artifact)
+        worker = self.open_worker(plan.env, accelerator=_device_accelerator(self.device), extra_env=plan.worker_env)
         try:
-            load_info = self._invoke_worker(worker, "load", **self.load_kwargs(artifact))
+            load_info = self._invoke_worker(worker, "load", **plan.load_kwargs)
+            self.validate_loaded(plan, load_info)
             self.on_loaded(artifact, load_info)
         except BaseException:
             worker.close()
             raise
-        self.attach_worker(worker, model_path=artifact, load_info=load_info)
+        self.attach_worker(
+            worker,
+            model_path=artifact,
+            load_info=load_info,
+            descriptor=plan.descriptor,
+            io=plan.io,
+        )
 
     def predict(self, inputs: dict[str, Any]) -> dict[str, np.ndarray]:
         """Run inference in the active isolated worker.
 
         Returns:
             Dictionary mapping output names to NumPy arrays.
+
+        Raises:
+            RuntimeError: If no worker is loaded.
         """
+        if self._worker is None or self._worker.closed:
+            msg = f"{type(self).__name__} is not loaded. Call load() first."
+            raise RuntimeError(msg)
         return self.format_outputs(self.call("predict", **self.prepare_inputs(inputs)))
 
     def reset(self) -> None:
-        """Forward ``reset`` to the active worker when loaded."""
+        """Reset the deterministic seed counter and forward ``reset`` to the active worker."""
+        self._calls = 0
         if self._worker is not None and not self._worker.closed:
             self.call("reset")
 
@@ -281,6 +324,9 @@ class IsolatedRuntimeAdapter(RuntimeAdapter):
         self._worker = None
         self.model = None
         self.model_path = None
+        self.descriptor = None
+        self.io = None
+        self._calls = 0
         if worker is not None:
             worker.close()
 
@@ -334,6 +380,7 @@ class ResetCallback(Callback):
 
 __all__ = [
     "IsolatedRuntimeAdapter",
+    "LoadPlan",
     "ResetCallback",
     "environment_record",
     "require_environment",

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -11,7 +12,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from physicalai.inference.utils import extract_images, extract_task, to_hwc_uint8
+from physicalai.inference.utils import (
+    ModalityIoSpec,
+    contained_path,
+    extract_images,
+    extract_task,
+    pack_action_chunk,
+    split_observation,
+    to_hwc_uint8,
+)
 
 
 class TestExtractImages:
@@ -191,6 +200,7 @@ import sys
 import physicalai.inference
 import physicalai.inference.postprocessors
 import physicalai.inference.utils
+import physicalai.inference.utils.paths
 
 loaded_isolate = [
     name for name in sys.modules if name == "physicalai.isolate" or name.startswith("physicalai.isolate.")
@@ -205,3 +215,150 @@ assert not loaded_isolate, loaded_isolate
         env={**os.environ, "PYTHONPATH": python_path},
     )
     assert result.returncode == 0, result.stderr
+
+
+class TestModalityIoSpec:
+    def test_dims_and_roundtrip(self, tmp_path: Path) -> None:
+        modality = tmp_path / "modality.json"
+        modality.write_text(
+            json.dumps(
+                {
+                    "video": {
+                        "image": {"original_key": "observation.images.front"},
+                        "wrist": {},
+                    },
+                    "state": {"arm": {"start": 0, "end": 6}, "gripper": {"start": 6, "end": 8}},
+                    "action": {"arm": {"start": 0, "end": 6}, "gripper": {"start": 6, "end": 7}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        spec = ModalityIoSpec.from_modality_json(modality)
+        assert spec.cameras == {"image": "front", "wrist": "wrist"}
+        assert spec.state_dim == 8
+        assert spec.action_dim == 7
+        assert ModalityIoSpec.from_dict(json.loads(json.dumps(spec.to_dict()))) == spec
+
+        empty_state = ModalityIoSpec(cameras={"video.front": "front"}, state={}, action={"action.a": (0, 2)})
+        assert empty_state.state_dim == 0
+        assert empty_state.action_dim == 2
+
+    def test_validation_constraints(self) -> None:
+        with pytest.raises(ValueError, match="Invalid slice"):
+            ModalityIoSpec.from_dict({"cameras": {}, "state": {"x": [2, 1]}, "action": {}})
+        with pytest.raises(ValueError, match="Invalid slice"):
+            ModalityIoSpec.from_dict({"cameras": {}, "state": {}, "action": {"a": [False, 1]}})
+        with pytest.raises(ValueError, match="video."):
+            ModalityIoSpec.from_dict(
+                {"cameras": {"front": "front"}, "state": {}, "action": {"action.a": [0, 2]}},
+                require_prefixes=True,
+            )
+        with pytest.raises(ValueError, match="Overlapping or incomplete"):
+            ModalityIoSpec.from_dict(
+                {"cameras": {"video.front": "front"}, "state": {}, "action": {"action.a": [1, 3]}},
+                require_prefixes=True,
+                contiguous_action=True,
+            )
+        with pytest.raises(ValueError, match="Invalid state mapping"):
+            ModalityIoSpec.from_dict(
+                {"cameras": {"video.front": "front"}, "state": {}, "action": {"action.a": [0, 2]}},
+                allow_empty_state=False,
+            )
+
+
+class TestSplitObservationAndPackActionChunk:
+    def test_split_observation_gr00t_and_starvla_modes(self) -> None:
+        spec = ModalityIoSpec(
+            cameras={"image": "front"},
+            state={"arm": (0, 2), "gripper": (2, 3)},
+            action={"arm": (0, 2), "gripper": (2, 3)},
+        )
+        frame = np.full((4, 5, 3), 0.5, dtype=np.float32)
+        out_batched = split_observation(
+            {"images": frame, "state": np.array([1.0, 2.0, 3.0]), "task": ["pick"]},
+            spec,
+            video_batch_axis=True,
+            single_camera_fallback=True,
+        )
+        assert out_batched["video"]["image"].shape == (1, 4, 5, 3)
+        assert out_batched["video"]["image"].dtype == np.uint8
+        np.testing.assert_allclose(out_batched["state"]["arm"], [[1.0, 2.0]])
+        assert out_batched["task"] == "pick"
+
+        out_strict = split_observation(
+            {"images": {"front": frame}, "state": np.array([[1.0, 2.0, 3.0]], dtype=np.float32), "task": "pick"},
+            spec,
+            strict_unit_float=True,
+        )
+        assert out_strict["video"]["image"].shape == (4, 5, 3)
+        with pytest.raises(ValueError, match="Images must be uint8"):
+            split_observation(
+                {"images": {"front": np.full((2, 2, 3), 2.0, dtype=np.float32)}, "state": np.zeros(3), "task": "t"},
+                spec,
+                strict_unit_float=True,
+            )
+        with pytest.raises(ValueError, match="task instruction string"):
+            split_observation(
+                {"images": {"front": frame}, "state": np.zeros(3), "task": 123},
+                spec,
+                strict_unit_float=True,
+            )
+
+    def test_pack_action_chunk(self) -> None:
+        spec = ModalityIoSpec(cameras={"c": "c"}, state={}, action={"x": (0, 1), "g": (1, 3)})
+        chunk = pack_action_chunk(
+            {"x": np.ones((4, 1)), "g": np.full((4, 2), 5.0)},
+            spec,
+            strict_finite=True,
+        )
+        assert chunk.shape == (1, 4, 3)
+        assert chunk.dtype == np.float32
+        np.testing.assert_array_equal(chunk[0, 0], [1.0, 5.0, 5.0])
+
+        with pytest.raises(ValueError, match="non-finite"):
+            pack_action_chunk({"x": np.full((2, 1), np.nan), "g": np.zeros((2, 2))}, spec, strict_finite=True)
+        with pytest.raises(ValueError, match="different horizons"):
+            pack_action_chunk({"x": np.zeros((2, 1)), "g": np.zeros((3, 2))}, spec)
+
+
+class TestContainedPath:
+    def test_valid_files_and_dirs(self, tmp_path: Path) -> None:
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        target = sub / "model.bin"
+        target.write_bytes(b"ok")
+
+        assert contained_path(tmp_path, "sub/model.bin", kind="file") == target.resolve()
+        assert contained_path(tmp_path, "sub", kind="dir") == sub.resolve()
+        assert contained_path(tmp_path, Path("sub/model.bin"), kind="any") == target.resolve()
+
+    def test_rejects_escape_symlink_and_wrong_kind(self, tmp_path: Path) -> None:
+        outside = tmp_path.parent / "outside_escape_test.txt"
+        outside.write_text("secret", encoding="utf-8")
+        try:
+            root = tmp_path / "pkg"
+            root.mkdir()
+            inner = root / "inner.txt"
+            inner.write_text("hi", encoding="utf-8")
+            link_out = root / "out_link.txt"
+            link_out.symlink_to(outside)
+            link_in = root / "in_link.txt"
+            link_in.symlink_to(inner)
+
+            with pytest.raises(ValueError, match="escapes"):
+                contained_path(root, "../outside_escape_test.txt", kind="file")
+            with pytest.raises(ValueError, match="escapes"):
+                contained_path(root, "out_link.txt", kind="file")
+            with pytest.raises(ValueError, match="Symbolic link"):
+                contained_path(root, "in_link.txt", kind="file")
+            assert contained_path(root, "in_link.txt", kind="file", allow_symlinks=True) == inner.resolve()
+            with pytest.raises(ValueError, match="relative"):
+                contained_path(root, "/etc/passwd", kind="file")
+            with pytest.raises(ValueError, match="non-empty"):
+                contained_path(root, "", kind="file")
+            with pytest.raises(ValueError, match="Expected directory"):
+                contained_path(root, "inner.txt", kind="dir")
+            with pytest.raises(ValueError, match="Expected file"):
+                contained_path(root, "missing.txt", kind="file")
+        finally:
+            outside.unlink(missing_ok=True)
