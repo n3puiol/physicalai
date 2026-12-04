@@ -13,6 +13,9 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+# nosemgrep: python.lang.compatibility.python37.python37-compatibility-importlib2 - Runtime requires Python 3.11+.
+from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -33,6 +36,7 @@ if TYPE_CHECKING:
     from physicalai.inference.model import InferenceModel
 
 _KNOWN_ACCELERATORS = frozenset({"cpu", "cuda", "cu128", "cu132", "xpu"})
+RUNTIME_WORKER_KIT: Traversable = resources.files("physicalai.inference.adapters") / "_worker_kit"
 
 
 def _device_accelerator(device: str) -> str:
@@ -71,6 +75,7 @@ class IsolatedRuntimeAdapter(RuntimeAdapter):
 
     entrypoint: ClassVar[str | os.PathLike[str] | Traversable]
     handler: ClassVar[str | None] = None
+    support_paths: ClassVar[tuple[str | os.PathLike[str] | Traversable, ...]] = ()
     video_batch_axis: ClassVar[bool] = False
     single_camera_fallback: ClassVar[bool] = False
     strict_unit_float: ClassVar[bool] = False
@@ -240,6 +245,7 @@ class IsolatedRuntimeAdapter(RuntimeAdapter):
             handler=self.handler,
             package=env.package,
             env=worker_env,
+            support_paths=self.support_paths,
             capture_stderr=True,
             log_label=type(self).__name__,
         )
@@ -379,6 +385,7 @@ class ResetCallback(Callback):
 
 
 __all__ = [
+    "RUNTIME_WORKER_KIT",
     "IsolatedRuntimeAdapter",
     "LoadPlan",
     "ResetCallback",

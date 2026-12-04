@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import queue
+import shutil
 import subprocess  # noqa: S404  # nosec B404  # ruff: ignore[noqa-comments] - PIPE constants and TimeoutExpired only; isolate launches workers.
 import tempfile
 import threading
@@ -113,6 +114,7 @@ class Worker:
         supported_versions: Callable[[str], bool] | None = None,
         env: Mapping[str, str] | None = None,
         cwd: str | os.PathLike[str] | None = None,
+        support_paths: Sequence[str | os.PathLike[str] | Traversable] = (),
         capture_stderr: bool = False,
         log_label: str | None = None,
         startup_timeout: float = _STARTUP_TIMEOUT_SECONDS,
@@ -131,6 +133,8 @@ class Worker:
                 and returning whether it is acceptable.
             env: Base environment variables for the worker; defaults to the host environment.
             cwd: Optional working directory for the worker.
+            support_paths: Optional helper files or directories appended to ``sys.path`` after
+                the plugin entrypoint via CLI ``--support`` flags.
             capture_stderr: Pipe worker stderr into Python logging and retain a diagnostic tail.
             log_label: Optional log prefix when *capture_stderr* is enabled.
             startup_timeout: Maximum seconds to wait for the startup handshake.
@@ -148,10 +152,12 @@ class Worker:
         self._resources = ExitStack()
         try:
             staged_entrypoint = self._resources.enter_context(_stage_worker_entrypoint(entrypoint))
+            staged_support = self._resources.enter_context(_stage_support_paths(support_paths))
+            support_args = _support_cli_args(staged_support)
             self.session = start(
                 target,
                 _WORKER_ENTRYPOINT,
-                args=("--rpc", str(staged_entrypoint), handler or ""),
+                args=(*support_args, "--rpc", str(staged_entrypoint), handler or ""),
                 cwd=cwd,
                 env=variables,
                 stdin=subprocess.PIPE,
@@ -529,6 +535,7 @@ def call(
     should_stop: Callable[[], bool] | None = None,
     env: Mapping[str, str] | None = None,
     cwd: str | os.PathLike[str] | None = None,
+    support_paths: Sequence[str | os.PathLike[str] | Traversable] = (),
     capture_stderr: bool = True,
     log_label: str | None = None,
 ) -> Any:  # noqa: ANN401  # ruff: ignore[noqa-comments] - arbitrary handler return value.
@@ -546,6 +553,7 @@ def call(
         supported_versions=supported_versions,
         env=env,
         cwd=cwd,
+        support_paths=support_paths,
         capture_stderr=capture_stderr,
         log_label=log_label,
     ) as worker:
@@ -562,6 +570,7 @@ def run_handler(
     kwargs: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
     cwd: str | os.PathLike[str] | None = None,
+    support_paths: Sequence[str | os.PathLike[str] | Traversable] = (),
 ) -> int:
     """Run a worker handler directly with inherited terminal streams and return its exit code.
 
@@ -572,11 +581,14 @@ def run_handler(
         Process exit status.
     """
     variables = _worker_variables(target, env)
-    with _stage_worker_entrypoint(entrypoint) as staged:
+    with ExitStack() as stack:
+        staged = stack.enter_context(_stage_worker_entrypoint(entrypoint))
+        staged_support = stack.enter_context(_stage_support_paths(support_paths))
+        support_args = _support_cli_args(staged_support)
         completed = run(
             target,
             _WORKER_ENTRYPOINT,
-            args=("--direct", str(staged), handler or "", method, json.dumps(dict(kwargs or {}))),
+            args=(*support_args, "--direct", str(staged), handler or "", method, json.dumps(dict(kwargs or {}))),
             check=False,
             cwd=cwd,
             env=variables,
@@ -641,6 +653,56 @@ def _stage_worker_entrypoint(
             msg = f"Worker entrypoint not found: {path}."
             raise FileNotFoundError(msg)
         yield path
+
+
+@contextmanager
+def _stage_support_path(
+    item: str | os.PathLike[str] | Traversable,
+) -> Generator[Path, None, None]:
+    if isinstance(item, (str, os.PathLike)):
+        path = Path(item).expanduser().resolve()
+        if path.is_dir():
+            yield path
+            return
+        if path.is_file():
+            # Stage a single file in its own private directory so unrelated sibling files stay hidden.
+            with tempfile.TemporaryDirectory(prefix="physicalai-isolate-support-") as temporary:
+                staged_dir = Path(temporary).resolve()
+                shutil.copy2(path, staged_dir / path.name)
+                yield staged_dir
+            return
+        msg = f"Worker support path must be an existing file or folder: {path}."
+        raise FileNotFoundError(msg)
+    if item.is_dir():
+        with tempfile.TemporaryDirectory(prefix="physicalai-isolate-support-") as temporary:
+            staged_dir = Path(temporary).resolve() / "support"
+            _copy_tree(item, staged_dir, label="Worker support path")
+            yield staged_dir
+        return
+    with resources.as_file(item) as resource_path:
+        path = Path(resource_path).resolve()
+        if not path.is_file():
+            msg = f"Worker support path not found: {path}."
+            raise FileNotFoundError(msg)
+        with tempfile.TemporaryDirectory(prefix="physicalai-isolate-support-") as temporary:
+            staged_dir = Path(temporary).resolve()
+            shutil.copy2(path, staged_dir / path.name)
+            yield staged_dir
+
+
+@contextmanager
+def _stage_support_paths(
+    support_paths: Sequence[str | os.PathLike[str] | Traversable],
+) -> Generator[tuple[Path, ...], None, None]:
+    with ExitStack() as stack:
+        yield tuple(stack.enter_context(_stage_support_path(item)) for item in support_paths)
+
+
+def _support_cli_args(staged_support: Sequence[Path]) -> tuple[str, ...]:
+    args: list[str] = []
+    for path in staged_support:
+        args.extend(("--support", str(path)))
+    return tuple(args)
 
 
 def _pump_frames(

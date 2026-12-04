@@ -80,11 +80,12 @@ class _BaseContext:
 
     CancelledError = _WorkerCancelledError
 
-    def __init__(self, *, hosted: bool) -> None:
+    def __init__(self, *, hosted: bool, support_paths: Sequence[Path] = ()) -> None:
         self.hosted = hosted
         self.cancelled = threading.Event()
         raw_project = os.environ.get(_PROJECT_ENV)
         self.project: Path | None = Path(raw_project) if raw_project else None
+        self.support_paths: tuple[Path, ...] = tuple(support_paths)
         self._lock = threading.Lock()
         self._processes: list[subprocess.Popen[str]] = []
 
@@ -188,8 +189,13 @@ class _BaseContext:
 class _RpcContext(_BaseContext):
     """Hosted RPC context emitting framed events over the private protocol pipe."""
 
-    def __init__(self, call_id: int, send: Callable[[dict[str, Any]], None]) -> None:
-        super().__init__(hosted=True)
+    def __init__(
+        self,
+        call_id: int,
+        send: Callable[[dict[str, Any]], None],
+        support_paths: Sequence[Path] = (),
+    ) -> None:
+        super().__init__(hosted=True, support_paths=support_paths)
         self._call_id = call_id
         self._send = send
 
@@ -241,7 +247,15 @@ def _isolate_stdio() -> tuple[BinaryIO, BinaryIO]:
     return os.fdopen(proto_in_fd, "rb"), os.fdopen(proto_out_fd, "wb")
 
 
-def _load_target(entrypoint: Path, handler_spec: str) -> Any:  # noqa: ANN401  # ruff: ignore[noqa-comments] - plugin module/object.
+def _append_support_paths(support_paths: Sequence[Path]) -> None:
+    """Append staged support directories to ``sys.path`` after entrypoint and stdlib."""
+    for path in support_paths:
+        entry = str(path.resolve())
+        if entry != _OWN_DIR and entry not in sys.path:
+            sys.path.append(entry)
+
+
+def _load_target(entrypoint: Path, handler_spec: str, support_paths: Sequence[Path] = ()) -> Any:  # noqa: ANN401  # ruff: ignore[noqa-comments] - plugin module/object.
     """Load the plugin's worker module or object without leaking unrelated folders.
 
     Returns:
@@ -259,11 +273,13 @@ def _load_target(entrypoint: Path, handler_spec: str) -> Any:  # noqa: ANN401  #
         folder = str(entrypoint.resolve())
         if folder not in sys.path:
             sys.path.insert(0, folder)
+        _append_support_paths(support_paths)
         if not module_name:
             msg = f"Folder worker entrypoint {entrypoint} requires a handler module name."
             raise ValueError(msg)
         module = importlib.import_module(module_name)
     else:
+        _append_support_paths(support_paths)
         spec = importlib.util.spec_from_file_location("_physicalai_plugin_worker", entrypoint.resolve())
         if spec is None or spec.loader is None:
             msg = f"Cannot load worker module from {entrypoint}."
@@ -396,7 +412,7 @@ def _read_commands(
         commands.put(None)
 
 
-def _serve_rpc(entrypoint: Path, handler_spec: str) -> int:
+def _serve_rpc(entrypoint: Path, handler_spec: str, support_paths: Sequence[Path] = ()) -> int:
     proto_in, proto_out = _isolate_stdio()
     write_lock = threading.Lock()
     state_lock = threading.Lock()
@@ -414,10 +430,11 @@ def _serve_rpc(entrypoint: Path, handler_spec: str) -> int:
         daemon=True,
     ).start()
     loaded: list[Any] = []
+    resolved_support = tuple(support_paths)
 
     def get_target() -> Any:  # noqa: ANN401
         if not loaded:
-            loaded.append(_load_target(entrypoint, handler_spec))
+            loaded.append(_load_target(entrypoint, handler_spec, resolved_support))
         return loaded[0]
 
     try:
@@ -430,7 +447,7 @@ def _serve_rpc(entrypoint: Path, handler_spec: str) -> int:
             if op == "hello":
                 _reply_hello(frame, call_id, send)
             elif op == "call":
-                ctx = _RpcContext(call_id, send)
+                ctx = _RpcContext(call_id, send, resolved_support)
                 with state_lock:
                     active_ctx[0] = ctx
                 try:
@@ -446,9 +463,16 @@ def _serve_rpc(entrypoint: Path, handler_spec: str) -> int:
                 stream.close()
 
 
-def _run_direct(entrypoint: Path, handler_spec: str, method: str, kwargs_json: str) -> int:
-    ctx = _BaseContext(hosted=False)
-    target = _load_target(entrypoint, handler_spec)
+def _run_direct(
+    entrypoint: Path,
+    handler_spec: str,
+    method: str,
+    kwargs_json: str,
+    support_paths: Sequence[Path] = (),
+) -> int:
+    resolved_support = tuple(support_paths)
+    ctx = _BaseContext(hosted=False, support_paths=resolved_support)
+    target = _load_target(entrypoint, handler_spec, resolved_support)
     kwargs = json.loads(kwargs_json)
     if not isinstance(kwargs, dict):
         msg = "Direct handler kwargs must be a JSON object."
@@ -477,30 +501,46 @@ def _run_command(command: Sequence[str]) -> int:
     return subprocess.call(argv, shell=False)  # noqa: S603  # nosec B603  # ruff: ignore[noqa-comments] - fixed argv.
 
 
+def _parse_support_flags(argv: Sequence[str]) -> tuple[tuple[Path, ...], Sequence[str]] | None:
+    support_dirs: list[Path] = []
+    idx = 0
+    while idx < len(argv) and argv[idx] == "--support":
+        if idx + 1 >= len(argv):
+            sys.stderr.write("usage: --support DIR ...\n")
+            return None
+        support_dirs.append(Path(argv[idx + 1]).resolve())
+        idx += 2
+    return tuple(support_dirs), argv[idx:]
+
+
 def main(argv: Sequence[str]) -> int:
     """Dispatch worker launch mode.
 
     Returns:
         Worker process exit code.
     """
+    parsed = _parse_support_flags(argv)
+    if parsed is None:
+        return 2
+    support_paths, rest = parsed
     code = 2
-    if not argv:
+    if not rest:
         sys.stderr.write("Missing worker mode.\n")
-    elif argv[0] == "--rpc":
-        if len(argv) < _RPC_MIN_ARGS:
+    elif rest[0] == "--rpc":
+        if len(rest) < _RPC_MIN_ARGS:
             sys.stderr.write("usage: --rpc ENTRYPOINT [HANDLER]\n")
         else:
-            handler_spec = argv[2] if len(argv) > _RPC_MIN_ARGS else ""
-            code = _serve_rpc(Path(argv[1]), handler_spec)
-    elif argv[0] == "--direct":
-        if len(argv) != _DIRECT_ARGC:
+            handler_spec = rest[2] if len(rest) > _RPC_MIN_ARGS else ""
+            code = _serve_rpc(Path(rest[1]), handler_spec, support_paths)
+    elif rest[0] == "--direct":
+        if len(rest) != _DIRECT_ARGC:
             sys.stderr.write("usage: --direct ENTRYPOINT HANDLER METHOD KWARGS_JSON\n")
         else:
-            code = _run_direct(Path(argv[1]), argv[2], argv[3], argv[4])
-    elif argv[0] == "--command":
-        code = _run_command(argv[1:])
+            code = _run_direct(Path(rest[1]), rest[2], rest[3], rest[4], support_paths)
+    elif rest[0] == "--command":
+        code = _run_command(rest[1:])
     else:
-        sys.stderr.write(f"Unknown worker mode {argv[0]!r}.\n")
+        sys.stderr.write(f"Unknown worker mode {rest[0]!r}.\n")
     return code
 
 

@@ -483,3 +483,121 @@ def test_isolate_environment_record_and_require_environment(tmp_path: Path) -> N
     assert "framework" not in rec_plain
     assert rec_plain["source"] == env_no_owner.source.provenance()
 
+
+def test_worker_support_paths_rpc_direct_shadowing_and_isolation(tmp_path: Path) -> None:
+    """support_paths are staged via CLI flags, trail entrypoint/stdlib, populate ctx.support_paths, and hide siblings."""
+    support_dir = tmp_path / "support_dir"
+    support_dir.mkdir()
+    (support_dir / "kit_helper.py").write_text("VALUE = 'from-kit'\n", encoding="utf-8")
+    (support_dir / "shared.py").write_text("SOURCE = 'support'\n", encoding="utf-8")
+    (support_dir / "json.py").write_text("SHADOWED = True\n", encoding="utf-8")
+
+    single_container = tmp_path / "single_container"
+    single_container.mkdir()
+    single_file = single_container / "solo_helper.py"
+    single_file.write_text("TAG = 'solo'\n", encoding="utf-8")
+    (single_container / "secret_sibling.py").write_text("LEAK = True\n", encoding="utf-8")
+
+    archive = tmp_path / "kit.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("zipkit/zip_helper.py", "ZIP_TAG = 'from-zip'\n")
+
+    worker_dir = tmp_path / "plugin_worker"
+    worker_dir.mkdir()
+    (worker_dir / "shared.py").write_text("SOURCE = 'entrypoint'\n", encoding="utf-8")
+    (worker_dir / "handler.py").write_text(
+        "import importlib, json, sys\n"
+        "from pathlib import Path\n"
+        "import kit_helper, shared, solo_helper, zip_helper\n"
+        "def inspect_env(ctx, out: str | None = None) -> dict:\n"
+        "    sibling_importable = True\n"
+        "    try:\n"
+        "        importlib.import_module('secret_sibling')\n"
+        "    except ModuleNotFoundError:\n"
+        "        sibling_importable = False\n"
+        "    result = {\n"
+        "        'kit': kit_helper.VALUE,\n"
+        "        'solo': solo_helper.TAG,\n"
+        "        'zip': zip_helper.ZIP_TAG,\n"
+        "        'shared': shared.SOURCE,\n"
+        "        'json_shadowed': hasattr(json, 'SHADOWED'),\n"
+        "        'sibling_importable': sibling_importable,\n"
+        "        'support_count': len(ctx.support_paths),\n"
+        "        'support_exist': all(Path(p).is_dir() for p in ctx.support_paths),\n"
+        "        'entrypoint_before_support': sys.path.index(str(Path(__file__).resolve().parent)) < sys.path.index(str(ctx.support_paths[0])),\n"
+        "    }\n"
+        "    if out is not None:\n"
+        "        Path(out).write_text(json.dumps(result), encoding='utf-8')\n"
+        "    return result\n",
+        encoding="utf-8",
+    )
+
+    support = (support_dir, single_file, zipfile.Path(archive, "zipkit/"))
+    target = ExternalInterpreter(sys.executable)
+
+    rpc_result = call(target, worker_dir, "inspect_env", handler="handler", support_paths=support)
+    assert rpc_result == {
+        "kit": "from-kit",
+        "solo": "solo",
+        "zip": "from-zip",
+        "shared": "entrypoint",
+        "json_shadowed": False,
+        "sibling_importable": False,
+        "support_count": 3,
+        "support_exist": True,
+        "entrypoint_before_support": True,
+    }
+
+    direct_out = tmp_path / "direct.json"
+    rc = run_handler(
+        target,
+        worker_dir,
+        "inspect_env",
+        handler="handler",
+        kwargs={"out": str(direct_out)},
+        support_paths=support,
+    )
+    assert rc == 0
+    assert json.loads(direct_out.read_text(encoding="utf-8")) == rpc_result
+
+
+def test_worker_support_paths_rejects_env_injection_and_keeps_own_dir_off_sys_path(tmp_path: Path) -> None:
+    """Host env vars cannot inject support paths, and isolate's _worker dir stays off sys.path."""
+    injected = tmp_path / "injected"
+    injected.mkdir()
+    (injected / "evil_mod.py").write_text("PWNED = True\n", encoding="utf-8")
+
+    script = tmp_path / "check_worker.py"
+    script.write_text(
+        "import importlib, sys\n"
+        "def check(ctx, own_dir: str) -> dict:\n"
+        "    try:\n"
+        "        importlib.import_module('evil_mod')\n"
+        "        imported_evil = True\n"
+        "    except ModuleNotFoundError:\n"
+        "        imported_evil = False\n"
+        "    return {\n"
+        "        'imported_evil': imported_evil,\n"
+        "        'own_on_path': own_dir in sys.path,\n"
+        "        'support_paths': [str(p) for p in ctx.support_paths],\n"
+        "    }\n",
+        encoding="utf-8",
+    )
+
+    own_dir = str(Path(_protocol.__file__).resolve().parent)
+    result = call(
+        ExternalInterpreter(sys.executable),
+        script,
+        "check",
+        kwargs={"own_dir": own_dir},
+        support_paths=(own_dir,),
+        env={
+            **os.environ,
+            "PHYSICALAI_WORKER_SUPPORT_PATHS": str(injected),
+            "PHYSICALAI_SUPPORT_PATHS": str(injected),
+        },
+    )
+    assert result["imported_evil"] is False
+    assert result["own_on_path"] is False
+
+
