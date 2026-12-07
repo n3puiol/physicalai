@@ -13,7 +13,7 @@ from typing import Any, ClassVar
 import pytest
 
 from physicalai import isolate
-from physicalai.inference.adapters._worker_kit import runtime_kit
+from physicalai.inference.adapters._worker_kit import physicalai_runtime_kit
 from physicalai.inference.adapters.isolated import RUNTIME_WORKER_KIT, IsolatedRuntimeAdapter, LoadPlan
 
 
@@ -66,7 +66,7 @@ def test_guard_remote_code_denies_all_by_default(monkeypatch: pytest.MonkeyPatch
     dynamic, auto_cfg, unrelated = _fake_transformers(monkeypatch)
     orig_unrelated = unrelated.get_class_from_dynamic_module  # type: ignore[attr-defined]
 
-    runtime_kit.guard_remote_code()
+    physicalai_runtime_kit.guard_remote_code()
 
     with pytest.raises(RuntimeError, match="disabled by Physical AI"):
         dynamic.get_class_from_dynamic_module("evil.Class", "/tmp/repo")  # type: ignore[attr-defined]
@@ -93,7 +93,7 @@ def test_guard_remote_code_allow_resolver_and_fallback_refusal(monkeypatch: pyte
             raise RuntimeError(msg)
         return None
 
-    runtime_kit.guard_remote_code(allow=resolver)
+    physicalai_runtime_kit.guard_remote_code(allow=resolver)
 
     assert dynamic.get_class_from_dynamic_module("trusted.Model", Path("/models/a")) is Trusted  # type: ignore[attr-defined]
     assert auto_cfg.get_class_from_dynamic_module("trusted.Model", None) is Trusted  # type: ignore[attr-defined]
@@ -111,11 +111,11 @@ def test_guard_remote_code_fails_closed_when_symbol_missing_or_not_callable(
 ) -> None:
     _fake_transformers(monkeypatch, with_symbol=False)
     with pytest.raises(RuntimeError, match="get_class_from_dynamic_module is missing"):
-        runtime_kit.guard_remote_code()
+        physicalai_runtime_kit.guard_remote_code()
 
     _fake_transformers(monkeypatch, with_symbol=True, symbol_value="not-a-function")
     with pytest.raises(RuntimeError, match="is not callable"):
-        runtime_kit.guard_remote_code()
+        physicalai_runtime_kit.guard_remote_code()
 
 
 def test_patched_restores_own_inherited_and_slotted_attributes() -> None:
@@ -132,14 +132,14 @@ def test_patched_restores_own_inherited_and_slotted_attributes() -> None:
             self.value = 1
 
     child = Child()
-    with runtime_kit.patched(child, "flag", "override"):
+    with physicalai_runtime_kit.patched(child, "flag", "override"):
         assert child.flag == "override"
         assert "flag" in vars(child)
     assert child.flag == "base"
     assert "flag" not in vars(child)
 
     slotted = Slotted()
-    with pytest.raises(ValueError, match="boom"), runtime_kit.patched(slotted, "value", 99):
+    with pytest.raises(ValueError, match="boom"), physicalai_runtime_kit.patched(slotted, "value", 99):
         assert slotted.value == 99
         msg = "boom"
         raise ValueError(msg)
@@ -148,11 +148,11 @@ def test_patched_restores_own_inherited_and_slotted_attributes() -> None:
 
 def test_argv_context_restores_sys_argv_on_success_and_error() -> None:
     original = list(sys.argv)
-    with runtime_kit.argv_context(["script.py", "--steps", "5"]):
+    with physicalai_runtime_kit.argv_context(["script.py", "--steps", "5"]):
         assert sys.argv == ["script.py", "--steps", "5"]
     assert sys.argv == original
 
-    with pytest.raises(RuntimeError, match="fail"), runtime_kit.argv_context(["x"]):
+    with pytest.raises(RuntimeError, match="fail"), physicalai_runtime_kit.argv_context(["x"]):
         assert sys.argv == ["x"]
         msg = "fail"
         raise RuntimeError(msg)
@@ -162,7 +162,7 @@ def test_argv_context_restores_sys_argv_on_success_and_error() -> None:
 def test_seed_torch_rng_noop_and_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     # seed=None never imports torch.
     monkeypatch.delitem(sys.modules, "torch", raising=False)
-    with runtime_kit.seed_torch_rng(None):
+    with physicalai_runtime_kit.seed_torch_rng(None):
         assert "torch" not in sys.modules
 
     seeded: list[tuple[str, int]] = []
@@ -203,11 +203,11 @@ def test_seed_torch_rng_noop_and_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_torch.randn = fake_randn  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
-    with runtime_kit.seed_torch_rng(123):
+    with physicalai_runtime_kit.seed_torch_rng(123):
         pass
     assert seeded == [("cpu", 123), ("cuda", 123)]
 
-    with runtime_kit.seed_torch_rng(42, cpu_randn_only=True):
+    with physicalai_runtime_kit.seed_torch_rng(42, cpu_randn_only=True):
         out = fake_torch.randn((2, 3), device="cuda:0", dtype="bfloat16")  # type: ignore[attr-defined]
         assert out.shape == (2, 3)
         assert out.seed == 42
@@ -219,11 +219,11 @@ def test_seed_torch_rng_noop_and_modes(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_isolated_runtime_adapter_forwards_support_paths_to_worker(tmp_path: Path) -> None:
     worker_script = tmp_path / "kit_infer_worker.py"
     worker_script.write_text(
-        "import runtime_kit\n"
+        "import physicalai_runtime_kit\n"
         "def load(model_path: str, device: str) -> dict:\n"
-        "    with runtime_kit.argv_context(['a', 'b']):\n"
+        "    with physicalai_runtime_kit.argv_context(['a', 'b']):\n"
         "        pass\n"
-        "    return {'ok': True, 'has_guard': callable(runtime_kit.guard_remote_code)}\n"
+        "    return {'ok': True, 'has_guard': callable(physicalai_runtime_kit.guard_remote_code)}\n"
         "def predict(inputs: dict) -> dict:\n"
         "    return inputs\n"
         "def reset() -> None:\n"
@@ -253,7 +253,7 @@ def test_isolated_runtime_adapter_forwards_support_paths_to_worker(tmp_path: Pat
 
 
 def test_worker_kit_and_inference_core_import_boundaries() -> None:
-    """runtime_kit is pure stdlib with zero physicalai imports, and inference core never imports isolate."""
+    """physicalai_runtime_kit is pure stdlib with zero physicalai imports, and inference core never imports isolate."""
     script = """
 import sys
 from pathlib import Path
@@ -263,13 +263,13 @@ import physicalai.inference.adapters
 
 assert not [m for m in sys.modules if m == "physicalai.isolate" or m.startswith("physicalai.isolate.")]
 
-# Execute runtime_kit as a standalone top-level module in a clean namespace (no physicalai imports).
+# Execute physicalai_runtime_kit as a standalone top-level module in a clean namespace (no physicalai imports).
 kit_dir = Path("src/physicalai/inference/adapters/_worker_kit").resolve()
 sys.path.insert(0, str(kit_dir))
 before = set(sys.modules)
-import runtime_kit
-after = set(sys.modules) - before
-forbidden = [m for m in after if m.startswith(("physicalai", "torch", "transformers", "numpy"))]
+import physicalai_runtime_kit
+after = set(sys.modules) - before - {"physicalai_runtime_kit"}
+forbidden = [m for m in after if m == "physicalai" or m.startswith(("physicalai.", "torch", "transformers", "numpy"))]
 assert not forbidden, forbidden
 """
     repo_root = Path(__file__).resolve().parents[3]

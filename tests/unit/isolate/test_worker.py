@@ -601,3 +601,37 @@ def test_worker_support_paths_rejects_env_injection_and_keeps_own_dir_off_sys_pa
     assert result["own_on_path"] is False
 
 
+@pytest.mark.parametrize("with_should_stop", [False, True])
+def test_worker_aborts_immediately_when_on_event_raises(tmp_path: Path, with_should_stop: bool) -> None:
+    """Host callback failure force-closes a busy worker instead of waiting for close_timeout."""
+    script = tmp_path / "busy_worker.py"
+    script.write_text(
+        "import time\n"
+        "def busy(ctx):\n"
+        "    for step in range(1, 200):\n"
+        "        ctx.progress(step, 200, {'loss': 1.0})\n"
+        "        time.sleep(0.2)\n"
+        "    return {'done': True}\n",
+        encoding="utf-8",
+    )
+
+    def fail_on_event(_name: str, _data: dict[str, Any]) -> None:
+        msg = "host callback failed"
+        raise RuntimeError(msg)
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="host callback failed"):
+        with Worker(ExternalInterpreter(sys.executable), script, capture_stderr=True) as worker:
+            worker.call(
+                "busy",
+                on_event=fail_on_event,
+                should_stop=(lambda: False) if with_should_stop else None,
+            )
+
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0, f"Expected immediate abort (<3.0s), took {elapsed:.2f}s"
+    assert worker.closed
+    assert worker.session.poll() is not None
+
+
+

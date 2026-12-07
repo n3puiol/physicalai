@@ -195,7 +195,7 @@ class Worker:
                 timeout=startup_timeout,
             )
         except BaseException:
-            self.close()
+            self.close(force=True)
             raise
 
     @property
@@ -243,7 +243,7 @@ class Worker:
             try:
                 _protocol.write_frame(stdin, {"op": "call", "id": call_id, "method": method, "kwargs": kwargs})
             except (OSError, _protocol.ProtocolError) as exc:
-                self.close()
+                self.close(force=True)
                 msg = f"Failed to send worker request {method!r}: {exc}{self._tail_suffix()}"
                 raise WorkerProtocolError(msg) from exc
 
@@ -259,9 +259,24 @@ class Worker:
                 terminate_grace=terminate_grace,
             )
 
-    def close(self) -> None:
-        """Ask the worker to exit cleanly, then stop it and release resources."""
-        self._finalizer()
+    def close(self, *, force: bool = False) -> None:
+        """Stop the worker and release resources.
+
+        Args:
+            force: When ``True``, skip the graceful ``close`` request and wait period,
+                closing stdin and immediately stopping the worker process group.
+        """
+        if not force:
+            self._finalizer()
+            return
+        if self._finalizer.detach() is not None:
+            _stop_worker(
+                self.session,
+                self._resources,
+                self._stderr_thread,
+                timeout=0.0,
+                force=True,
+            )
 
     def __enter__(self) -> Self:
         return self
@@ -360,18 +375,24 @@ class Worker:
             try:
                 frame = _protocol.read_frame(stdout)
             except (OSError, _protocol.ProtocolError) as exc:
-                self.close()
+                self.close(force=True)
                 msg = f"Isolated worker exchange failed: {exc}{self._tail_suffix()}"
                 raise WorkerProtocolError(msg) from exc
             except BaseException:
-                self.close()
+                self.close(force=True)
                 raise
             if frame is None:
                 status = self.session.poll()
-                self.close()
+                self.close(force=True)
                 msg = f"Isolated worker exited unexpectedly with status {status}.{self._tail_suffix()}"
                 raise WorkerProtocolError(msg)
-            done, value = self._dispatch_reply(frame, call_id, on_event)
+            try:
+                done, value = self._dispatch_reply(frame, call_id, on_event)
+            except (WorkerError, WorkerCancelledError, WorkerProtocolError):
+                raise
+            except BaseException:
+                self.close(force=True)
+                raise
             if done:
                 return value
 
@@ -399,29 +420,38 @@ class Worker:
         terminated_at: float | None = None
         last_step: int | None = None
 
-        while True:
-            item = _poll_queue(frames)
-            if item is not None:
-                done, value, last_step = self._consume_cancellable_item(
-                    item,
-                    call_id=call_id,
-                    on_event=on_event,
-                    cancelled_at=cancelled_at,
-                    last_step=last_step,
-                )
-                if done:
-                    pump_thread.join(timeout=1.0)
-                    return value
+        try:
+            while True:
+                item = _poll_queue(frames)
+                if item is not None:
+                    done, value, last_step = self._consume_cancellable_item(
+                        item,
+                        call_id=call_id,
+                        on_event=on_event,
+                        cancelled_at=cancelled_at,
+                        last_step=last_step,
+                    )
+                    if done:
+                        pump_thread.join(timeout=1.0)
+                        return value
 
-            cancelled_at, terminated_at = self._check_cancel_escalation(
-                stdin,
-                call_id=call_id,
-                should_stop=should_stop,
-                cancelled_at=cancelled_at,
-                terminated_at=terminated_at,
-                cancel_grace=cancel_grace,
-                terminate_grace=terminate_grace,
-            )
+                cancelled_at, terminated_at = self._check_cancel_escalation(
+                    stdin,
+                    call_id=call_id,
+                    should_stop=should_stop,
+                    cancelled_at=cancelled_at,
+                    terminated_at=terminated_at,
+                    cancel_grace=cancel_grace,
+                    terminate_grace=terminate_grace,
+                )
+        except (WorkerError, WorkerCancelledError):
+            pump_thread.join(timeout=1.0)
+            raise
+        except WorkerProtocolError:
+            raise
+        except BaseException:
+            self.close(force=True)
+            raise
 
     def _consume_cancellable_item(
         self,
@@ -433,13 +463,13 @@ class Worker:
         last_step: int | None,
     ) -> tuple[bool, Any, int | None]:
         if isinstance(item, _StreamEOF):
-            self.close()
+            self.close(force=True)
             if cancelled_at is not None:
                 raise WorkerCancelledError(last_step)
             msg = f"Isolated worker exited unexpectedly with status {self.session.poll()}.{self._tail_suffix()}"
             raise WorkerProtocolError(msg)
         if isinstance(item, BaseException):
-            self.close()
+            self.close(force=True)
             if cancelled_at is not None:
                 raise WorkerCancelledError(last_step) from item
             msg = f"Isolated worker exchange failed: {item}{self._tail_suffix()}"
@@ -488,13 +518,17 @@ class Worker:
                 name = frame.get("name")
                 data = frame.get("data")
                 if not isinstance(name, str) or not isinstance(data, dict):
-                    self.close()
+                    self.close(force=True)
                     msg = f"Malformed worker event frame: {frame!r}."
                     raise WorkerProtocolError(msg)
-                on_event(name, data)
+                try:
+                    on_event(name, data)
+                except BaseException:
+                    self.close(force=True)
+                    raise
             return False, None
         if frame.get("id") not in {call_id, None}:
-            self.close()
+            self.close(force=True)
             msg = f"Worker reply id {frame.get('id')!r} did not match call {call_id}."
             raise WorkerProtocolError(msg)
         if op == "ok":
@@ -506,7 +540,7 @@ class Worker:
             step_int = step if isinstance(step, int) and not isinstance(step, bool) else None
             data = frame.get("data")
             raise WorkerCancelledError(step_int, data if isinstance(data, dict) else None)
-        self.close()
+        self.close(force=True)
         msg = f"Unknown worker reply op {op!r}."
         raise WorkerProtocolError(msg)
 
@@ -755,17 +789,27 @@ def _stop_worker(
     resources_stack: ExitStack,
     stderr_thread: threading.Thread | None,
     timeout: float,
+    *,
+    force: bool = False,
 ) -> None:
     try:
         if session.poll() is None and session.stdin is not None:
-            with contextlib.suppress(OSError, ValueError, _protocol.ProtocolError):
-                _protocol.write_frame(cast("BinaryIO", session.stdin), {"op": "close"})
+            if not force:
+                with contextlib.suppress(OSError, ValueError, _protocol.ProtocolError):
+                    _protocol.write_frame(cast("BinaryIO", session.stdin), {"op": "close"})
             with contextlib.suppress(OSError):
                 session.stdin.close()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            session.wait(timeout=timeout)
+        if force:
+            if session.poll() is None:
+                session.terminate()
+        else:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                session.wait(timeout=timeout)
     finally:
-        session.close()
+        if force:
+            session.close(timeout=0.5)
+        else:
+            session.close()
         if stderr_thread is not None:
             stderr_thread.join(timeout=1.0)
         resources_stack.close()
