@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -14,7 +15,7 @@ from ._accelerator import canonical_accelerator, resolve_accelerator
 from ._sources import BundledProject
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     # nosemgrep: python.lang.compatibility.python37.python37-compatibility-importlib2 - Runtime requires Python 3.11+.
     from importlib.resources.abc import Traversable
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 
     from ._environment import PreparedEnvironment, Provider
     from ._sources import ProjectSource
+    from ._worker import Worker
 
 _PROFILE_ITEM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
@@ -285,6 +287,67 @@ class Environment:
         from ._environment import prepare as isolate_prepare  # noqa: PLC0415
 
         return isolate_prepare(self, accelerator=accelerator, provider=provider, offline=offline, labels=labels)
+
+    def worker(
+        self,
+        entrypoint: str | os.PathLike[str] | Traversable,
+        handler: str | None = None,
+        *,
+        accelerator: str = "auto",
+        interpreter: str | os.PathLike[str] | None = None,
+        project: str | os.PathLike[str] | None = None,
+        offline: bool = False,
+        env: Mapping[str, str] | None = None,
+        extra_env: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
+        expected_version: str | None = None,
+        supported_versions: Callable[[str], bool] | None = None,
+        capture_stderr: bool = True,
+        log_label: str | None = None,
+    ) -> Worker:
+        """Prepare this environment (or attach an external interpreter) and start a :class:`Worker`.
+
+        Args:
+            entrypoint: Single ``.py`` file or folder resource containing the worker module(s).
+            handler: Optional ``module:attr``, ``module``, or ``attr`` target inside *entrypoint*.
+            accelerator: Accelerator profile passed to :meth:`prepare` when *interpreter* is ``None``.
+            interpreter: Optional user-managed Python executable bypassing ``uv`` preparation.
+            project: Optional project checkout forwarded with *interpreter*.
+            offline: Forward ``offline=True`` to :meth:`prepare`.
+            env: Base environment variables for the worker; defaults to ``os.environ``.
+            extra_env: Optional environment variable overrides merged on top of *env*.
+            cwd: Optional working directory for the worker.
+            expected_version: Optional exact version required for :attr:`package`.
+            supported_versions: Optional predicate validating the reported version of :attr:`package`.
+            capture_stderr: Pipe worker stderr into Python logging and retain a diagnostic tail.
+            log_label: Optional log prefix; defaults to :attr:`owner` or :attr:`name`.
+
+        Returns:
+            A started :class:`~physicalai.isolate.Worker` after handshake completion.
+        """
+        from ._runner import ExternalInterpreter  # noqa: PLC0415
+        from ._worker import Worker  # noqa: PLC0415
+
+        target: PreparedEnvironment | ExternalInterpreter
+        if interpreter is not None:
+            target = ExternalInterpreter(interpreter, project=project)
+        else:
+            target = self.prepare(accelerator, offline=offline)
+        variables = dict(os.environ if env is None else env)
+        if extra_env:
+            variables.update(extra_env)
+        return Worker(
+            target,
+            entrypoint,
+            handler=handler,
+            package=self.package,
+            expected_version=expected_version,
+            supported_versions=supported_versions,
+            env=variables,
+            cwd=cwd,
+            capture_stderr=capture_stderr,
+            log_label=log_label or self.owner or self.name,
+        )
 
     def locked_version(self, project: Path | Traversable | None = None) -> str:
         """Read the exact pinned version of :attr:`package` from ``uv.lock``.

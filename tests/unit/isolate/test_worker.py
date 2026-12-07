@@ -342,3 +342,87 @@ def test_worker_can_import_its_own_protocol_and_host_modules_without_collision(t
     result = call(ExternalInterpreter(sys.executable), folder, "check", handler="handler")
 
     assert result == ["plugin-protocol", "plugin-host"]
+
+
+def test_run_subprocess_supports_custom_parse_line_and_extracts_total(tmp_path: Path) -> None:
+    script = tmp_path / "parse_worker.py"
+    script.write_text(
+        "import re\n"
+        "PAT = re.compile(r'step=(?P<step>\\d+)/(?P<total>\\d+) loss=(?P<loss>[0-9.]+)')\n"
+        "def _parse(line: str):\n"
+        "    m = PAT.search(line)\n"
+        "    if not m:\n"
+        "        return None\n"
+        "    return {'step': int(m['step']), 'total': int(m['total']), 'loss': float(m['loss'])}\n"
+        "def run_job(ctx):\n"
+        "    ctx.run_subprocess(\n"
+        "        ['python', '-c', \"print('noise'); print('step=1/4 loss=0.5'); print('step=2/4 loss=0.25')\"],\n"
+        "        parse_line=_parse,\n"
+        "    )\n"
+        "    return 'done'\n",
+        encoding="utf-8",
+    )
+    events: list[tuple[str, dict[str, object]]] = []
+
+    result = call(
+        ExternalInterpreter(sys.executable),
+        script,
+        "run_job",
+        on_event=lambda name, data: events.append((name, data)),
+    )
+
+    assert result == "done"
+    assert events == [
+        ("progress", {"step": 1, "total": 4, "metrics": {"loss": 0.5}}),
+        ("progress", {"step": 2, "total": 4, "metrics": {"loss": 0.25}}),
+    ]
+
+
+def test_external_interpreter_forwards_project_and_environment_worker_opens_with_extra_env(tmp_path: Path) -> None:
+    from physicalai.isolate import BundledProject, Environment
+
+    project = tmp_path / "checkout"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (project / "uv.lock").write_text('version = 1\n', encoding="utf-8")
+    script = tmp_path / "env_worker.py"
+    script.write_text(
+        "import os\n"
+        "def inspect(ctx):\n"
+        "    return {'project': str(ctx.project), 'flag': os.environ.get('TEST_EXTRA_FLAG')}\n",
+        encoding="utf-8",
+    )
+    env = Environment(source=BundledProject(project), name="demo", owner="acme")
+
+    with env.worker(
+        script,
+        interpreter=sys.executable,
+        project=project,
+        extra_env={"TEST_EXTRA_FLAG": "enabled"},
+    ) as worker:
+        info = worker.call("inspect")
+
+    assert info == {"project": str(project.resolve()), "flag": "enabled"}
+
+
+def test_host_callback_error_aborts_busy_worker_without_waiting_close_timeout(tmp_path: Path) -> None:
+    script = tmp_path / "busy_worker.py"
+    script.write_text(
+        "import time\n"
+        "def slow(ctx):\n"
+        "    ctx.progress(1, 10, {'loss': 1.0})\n"
+        "    time.sleep(60)\n"
+        "    return 'never'\n",
+        encoding="utf-8",
+    )
+
+    def fail_on_event(_name: str, _data: dict[str, object]) -> None:
+        raise RuntimeError("host callback boom")
+
+    started = time.monotonic()
+    with Worker(ExternalInterpreter(sys.executable), script, close_timeout=30.0) as worker:
+        with pytest.raises(RuntimeError, match="host callback boom"):
+            worker.call("slow", on_event=fail_on_event)
+        assert worker.closed
+    elapsed = time.monotonic() - started
+    assert elapsed < 5.0

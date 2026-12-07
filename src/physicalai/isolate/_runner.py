@@ -129,11 +129,18 @@ class ExternalInterpreter:
 
     Attributes:
         python: Absolute path to the Python executable.
+        project: Optional project checkout directory forwarded as ``PHYSICALAI_WORKER_PROJECT``.
     """
 
     python: Path
+    project: Path | None
 
-    def __init__(self, python: str | os.PathLike[str]) -> None:
+    def __init__(
+        self,
+        python: str | os.PathLike[str],
+        *,
+        project: str | os.PathLike[str] | None = None,
+    ) -> None:
         """Store the interpreter as an absolute path.
 
         Args:
@@ -141,9 +148,10 @@ class ExternalInterpreter:
                 value. ``~`` is expanded; a bare name such as ``python3`` is looked up on ``PATH``,
                 as a shell would; and a relative path is made absolute against the current
                 directory, so a session's ``cwd`` does not change it.
+            project: Optional project checkout directory associated with this interpreter.
 
         Raises:
-            ValueError: If the path is empty.
+            ValueError: If *python* is empty.
         """
         name = os.fspath(python)
         if not name:
@@ -155,6 +163,8 @@ class ExternalInterpreter:
         # absolute(), not resolve(): following a venv's bin/python symlink would run the base
         # interpreter without the venv.
         object.__setattr__(self, "python", Path(python).expanduser().absolute())
+        resolved_project = Path(project).expanduser().resolve() if project is not None else None
+        object.__setattr__(self, "project", resolved_project)
 
 
 class Session:

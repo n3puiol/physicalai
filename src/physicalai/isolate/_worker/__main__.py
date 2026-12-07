@@ -35,6 +35,7 @@ import subprocess  # noqa: S404  # nosec B404  # ruff: ignore[noqa-comments] - r
 import sys
 import threading
 import traceback
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -58,7 +59,7 @@ _OWN_DIR = str(Path(__file__).resolve().parent)
 sys.path[:] = [entry for entry in sys.path if entry != _OWN_DIR]
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
 
 _PROJECT_ENV = "PHYSICALAI_WORKER_PROJECT"
 _RPC_MIN_ARGS = 2
@@ -122,9 +123,10 @@ class _BaseContext:
         *,
         total: int | None = None,
         is_progress: Callable[[dict[str, Any]], bool] | None = None,
+        parse_line: Callable[[str], Mapping[str, Any] | None] | None = None,
         **popen: Any,  # noqa: ANN401  # ruff: ignore[noqa-comments] - forwarded to subprocess.
     ) -> None:
-        """Run a native command, forwarding output and optional JSON-line progress.
+        """Run a native command, forwarding output and optional structured progress.
 
         ``python`` runs this environment's interpreter; bare names resolve against
         the environment's console-scripts directory first. Outside RPC mode the
@@ -140,6 +142,7 @@ class _BaseContext:
             if returncode:
                 raise subprocess.CalledProcessError(returncode, argv)
             return
+        parse = _try_json if parse_line is None else parse_line
         # A stray non-UTF-8 byte in framework output must not abort the run.
         process = subprocess.Popen(  # noqa: S603  # nosec B603  # ruff: ignore[noqa-comments] - fixed argv.
             argv,
@@ -159,14 +162,18 @@ class _BaseContext:
             for line in process.stdout or ():
                 sys.stderr.write(line)
                 sys.stderr.flush()
-                record = _try_json(line)
+                record = parse(line)
                 if (
-                    isinstance(record, dict)
+                    isinstance(record, Mapping)
                     and type(record.get("step")) is int
-                    and (is_progress is None or is_progress(record))
+                    and (is_progress is None or is_progress(dict(record)))
                 ):
-                    step = record["step"]
-                    self.progress(step, total, {k: v for k, v in record.items() if k != "step"})
+                    rec_step: int = record["step"]
+                    step = rec_step
+                    raw_total = record.get("total")
+                    rec_total = raw_total if type(raw_total) is int else total
+                    metrics = {k: v for k, v in record.items() if k not in {"step", "total"}}
+                    self.progress(rec_step, rec_total, metrics)
             returncode = process.wait()
         finally:
             with self._lock:

@@ -215,3 +215,42 @@ def test_hardware_detection_prefers_verified_nvidia_over_intel_igpu(
     monkeypatch.setattr(_accelerator, "_hardware_accelerators", lambda: ("cuda", "xpu"))
     assert resolve_accelerator("auto", allowed=("cpu", "cuda", "xpu")) == "cuda"
     assert resolve_accelerator("auto", allowed=("cpu", "xpu")) == "xpu"
+
+
+def test_environment_record_and_require_environment(tmp_path: Path) -> None:
+    from physicalai.isolate import environment_record, require_environment
+
+    project = _write_project(tmp_path / "env")
+    multi = Environment(
+        source=BundledProject(project),
+        profiles={"cpu": SyncProfile(extras=("cpu",)), "cuda": SyncProfile(extras=("cu132",))},
+        name="default",
+        owner="acme",
+    )
+    single = Environment(
+        source=BundledProject(project),
+        profile=SyncProfile(extras=("cpu",)),
+        name="export",
+        owner="acme",
+    )
+
+    rec_cuda = environment_record(multi, "cuda", include_source=True)
+    assert rec_cuda["name"] == "default"
+    assert rec_cuda["key"] == multi.key("cuda")
+    assert rec_cuda["framework"] == "acme"
+    assert "source" in rec_cuda
+
+    matched = require_environment(rec_cuda, (multi, single))
+    assert matched.profiles is None
+    assert matched.key() == multi.key("cuda")
+
+    rec_single = environment_record(single)
+    assert set(rec_single) == {"name", "key"}
+    assert require_environment(rec_single, (multi, single)) is single
+
+    with pytest.raises(ValueError, match="does not match"):
+        require_environment({"name": "default", "key": "0" * 64}, (multi, single))
+    with pytest.raises(TypeError, match="must be a mapping"):
+        require_environment("not-a-mapping", (multi,))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-empty string"):
+        require_environment({"name": "", "key": "abc"}, (multi,))
